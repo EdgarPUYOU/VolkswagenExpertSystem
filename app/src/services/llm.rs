@@ -32,6 +32,8 @@ pub struct Ctx<'a> {
     pub snap: &'a Snapshot,
     pub md: &'a MarketData,
     pub sd: &'a SalesData,
+    /// The decision database, for the tools that save and read decisions. Locked only while one tool runs.
+    pub db: Option<&'a std::sync::Mutex<rusqlite::Connection>>,
 }
 
 /// What a conversation turn reports while it runs, so the UI can show the answer as it is written.
@@ -189,6 +191,14 @@ pub fn system_prompt(today: &str) -> String {
          concept questions (for example what a contribution margin or a volume discount is).\n\
          To choose between suppliers, models or sites on measures the user names (cost, lead time, margin), use rank_options; \
          for a full explainable decision with pairwise judgments, point the user to the DSS builder page.\n\
+         To build a decision in conversation: (1) propose_decision shows a draft and saves nothing; show it and ask whether to create it. \
+         (2) Only when the user replies yes, in a later message, call create_decision with the same arguments and confirmed=true. \
+         (3) Judge one group at a time (list_decisions shows the open pairs): ask about a few pairs in plain words, convert the answers \
+         to the 1 to 9 scale (3 moderately, 5 strongly, 7 very strongly, 9 extremely, 1/3 to 1/9 when the second wins), record them with \
+         set_judgments, then report the consistency ratio and the worst pair; if CR is above 0.10 ask whether to revisit that pair. \
+         Record only what the user said, never your own guesses. (4) run_decision when the groups are judged, then explain the winner, \
+         the weights and how stable it is, and give the link. (5) Marking a run final is separate: ask, and call mark_final_run with \
+         confirmed=true only after the user says yes. Never save, finalise or change a decision the user did not ask for.\n\
          When you do state a number about this business, it must come from a tool result: never invent or estimate figures yourself. \
          If a question needs data the tools cannot give, say so and say what the tools can answer.\n\
          All data is synthetic and illustrative; say so when you give headline figures. State the assumptions a tool reports \
@@ -220,7 +230,12 @@ fn run_tool(cx: &Ctx, name: &str, raw_args: &str, today: &str) -> (String, Vec<B
     if args.is_null() {
         return (format!("error: the arguments were not valid JSON: {}", clip(raw_args, 200)), vec![], Value::Null);
     }
-    match chat::call_tool(cx.kg, cx.snap, cx.md, cx.sd, name, &args, today) {
+    let guard = cx.db.map(|m| m.lock());
+    let conn = match &guard {
+        Some(Ok(g)) => Some(&**g),
+        _ => None,
+    };
+    match chat::call_tool_with(conn, cx.kg, cx.snap, cx.md, cx.sd, name, &args, today) {
         Ok(out) => {
             let data = clip(&out.data.to_string(), MAX_TOOL_CHARS);
             (format!("{}\n\nData (JSON, may be truncated):\n{data}", out.summary), out.blocks, args)
@@ -256,6 +271,7 @@ pub async fn converse_stream<B: ChatBackend>(
 
     let mut blocks: Vec<Block> = Vec::new();
     let mut calls: Vec<ToolCall> = Vec::new();
+    let mut proposed = false;
     for _ in 0..MAX_STEPS {
         let body = json!({ "model": model, "messages": messages, "tools": tools, "temperature": 0.1, "max_tokens": 1500 });
         let mut streamed = false;
@@ -286,7 +302,13 @@ pub async fn converse_stream<B: ChatBackend>(
             let id = c["id"].as_str().unwrap_or_default();
             let name = c["function"]["name"].as_str().unwrap_or_default();
             emit(Event::Tool(name.to_string()));
-            let (content, produced, args) = run_tool(cx, name, c["function"]["arguments"].as_str().unwrap_or(""), today);
+            let (content, produced, args) = if proposed && chat::WRITE_TOOLS.contains(&name) {
+                // a save needs the user's yes in a message of their own, never in the turn that proposed it
+                ("error: the user has not seen this proposal yet. Show it, ask whether to go ahead and wait for their reply; do not save in this turn".to_string(), vec![], Value::Null)
+            } else {
+                run_tool(cx, name, c["function"]["arguments"].as_str().unwrap_or(""), today)
+            };
+            proposed |= name == "propose_decision" && !content.starts_with("error:");
             if !content.starts_with("error:") {
                 if !produced.is_empty() {
                     emit(Event::Blocks(produced.clone()));
@@ -359,7 +381,7 @@ mod tests {
 
     async fn run(script: &Script, message: &str, history: &[Turn]) -> Result<Reply> {
         let w = world();
-        let cx = Ctx { kg: &w.3, snap: &w.0, md: &w.1, sd: &w.2 };
+        let cx = Ctx { kg: &w.3, snap: &w.0, md: &w.1, sd: &w.2, db: None };
         converse(script, "deepseek-chat", &cx, message, history, "2026-11-27").await
     }
 
@@ -374,6 +396,9 @@ mod tests {
         assert!(system_prompt("2026-11-27").contains("2026-11-27"));
         let p = system_prompt("2026-11-27");
         assert!(p.contains("rank_options") && p.contains("DSS builder"), "the prompt must say when to rank options");
+        for t in ["propose_decision", "create_decision", "set_judgments", "run_decision", "mark_final_run", "confirmed=true"] {
+            assert!(p.contains(t), "the prompt must explain {t}");
+        }
     }
 
     #[tokio::test]
@@ -544,7 +569,7 @@ mod tests {
             text("Rubber costs more."),
         ]);
         let w = world();
-        let cx = Ctx { kg: &w.3, snap: &w.0, md: &w.1, sd: &w.2 };
+        let cx = Ctx { kg: &w.3, snap: &w.0, md: &w.1, sd: &w.2, db: None };
         let mut seen: Vec<String> = vec![];
         let r = converse_stream(&script, "m", &cx, "rubber +15%?", &[], "2026-11-27", &mut |e| {
             seen.push(match e {
@@ -557,5 +582,36 @@ mod tests {
         .unwrap();
         assert_eq!(r.text, "Rubber costs more.");
         assert_eq!(seen, vec!["tool:run_scenario", "blocks:true", "text:Rubber costs more."]);
+    }
+
+    #[tokio::test]
+    async fn a_decision_cannot_be_saved_in_the_turn_that_proposed_it() {
+        let (kg, mut conn) = crate::kg::load_for_test();
+        crate::seed::seed(&kg, &mut conn).unwrap();
+        let w = (Snapshot::load(&kg, &conn).unwrap(), MarketData::load(&kg, &conn).unwrap(), SalesData::load(&kg, &conn).unwrap());
+        let db = std::sync::Mutex::new(conn);
+        let cx = Ctx { kg: &kg, snap: &w.0, md: &w.1, sd: &w.2, db: Some(&db) };
+        let args = r#"{"name":"Pick","kind":"suppliers","items":["Illustrative Battery Systems","Northstar Seating"],"metrics":["annual_spend"]"#;
+        let count = || db.lock().unwrap().query_row("SELECT COUNT(*) FROM dss_scenarios", [], |r| r.get::<_, i64>(0)).unwrap();
+
+        // the model proposes and, in the same turn, tries to save: refused
+        let script = Script::new(vec![
+            tool_call("c1", "propose_decision", &format!("{args}}}")),
+            tool_call("c2", "create_decision", &format!("{args},\"confirmed\":true}}")),
+            text("Shall I create it?"),
+        ]);
+        let r = converse_stream(&script, "m", &cx, "set up a supplier decision", &[], "2026-11-27", &mut |_| {}).await.unwrap();
+        assert_eq!(count(), 0, "nothing saved before the user answered");
+        assert_eq!(r.tool_calls.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), vec!["propose_decision"]);
+        let seen = script.seen.lock().unwrap();
+        let last = seen.last().unwrap()["messages"].as_array().unwrap().iter().rev().find(|m| m["role"] == "tool").unwrap()["content"].as_str().unwrap().to_string();
+        assert!(last.starts_with("error:") && last.contains("has not seen this proposal"), "{last}");
+        drop(seen);
+
+        // next turn the user said yes: the save goes through
+        let script = Script::new(vec![tool_call("c3", "create_decision", &format!("{args},\"confirmed\":true}}")), text("Created.")]);
+        let r = converse_stream(&script, "m", &cx, "yes, create it", &[], "2026-11-27", &mut |_| {}).await.unwrap();
+        assert_eq!(count(), 1);
+        assert_eq!(r.tool_calls[0].name, "create_decision");
     }
 }

@@ -57,11 +57,12 @@ fn add_own_criteria(spec: &mut DssSpec, own: &[NewCriterion]) -> Result<()> {
     Ok(())
 }
 
-pub fn create(conn: &Connection, snap: &Snapshot, md: &MarketData, req: CreateRequest) -> Result<i64> {
-    let (kind, mut spec) = match (req.spec, req.items.is_empty()) {
-        (Some(spec), _) => (req.resource_kind.unwrap_or_else(|| "custom".into()), spec),
+/// The kind and spec a request describes, without saving anything.
+pub fn build_spec(snap: &Snapshot, md: &MarketData, req: &CreateRequest) -> Result<(String, DssSpec)> {
+    let (kind, mut spec) = match (&req.spec, req.items.is_empty()) {
+        (Some(spec), _) => (req.resource_kind.clone().unwrap_or_else(|| "custom".into()), spec.clone()),
         (None, false) => {
-            let Some(kind) = req.resource_kind else {
+            let Some(kind) = req.resource_kind.clone() else {
                 return bad("name the resource kind the items come from");
             };
             let cat = resources::catalogue(&kind, snap, md)?;
@@ -70,6 +71,11 @@ pub fn create(conn: &Connection, snap: &Snapshot, md: &MarketData, req: CreateRe
         (None, true) => return bad("pick resources to compare or send a full spec"),
     };
     add_own_criteria(&mut spec, &req.criteria)?;
+    Ok((kind, spec))
+}
+
+pub fn create(conn: &Connection, snap: &Snapshot, md: &MarketData, req: CreateRequest) -> Result<i64> {
+    let (kind, spec) = build_spec(snap, md, &req)?;
     store::create(conn, &NewScenario { name: req.name, goal: req.goal, resource_kind: kind, spec })
 }
 

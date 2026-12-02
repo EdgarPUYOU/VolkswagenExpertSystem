@@ -6,6 +6,8 @@
 //! The planner is the only part that guesses; swap it for an LLM that calls the same tools and
 //! nothing else changes. Tools never accept SPARQL or SQL.
 
+mod dss_tools;
+
 use super::combined::{self, CombinedRequest};
 use super::dss;
 use crate::kg::Kg;
@@ -170,6 +172,15 @@ fn parse<T: DeserializeOwned>(args: &Value) -> Result<T> {
 // ---------------------------------------------------------------- tool catalogue
 
 pub fn tools() -> Vec<Tool> {
+    let mut all = base_tools();
+    all.extend(dss_tools::tools());
+    all
+}
+
+/// Tools that save something; the language-model layer will not run them in the turn that proposed one.
+pub const WRITE_TOOLS: [&str; 2] = dss_tools::WRITES;
+
+fn base_tools() -> Vec<Tool> {
     let none = || json!({ "type": "object", "properties": {} });
     vec![
         Tool {
@@ -491,6 +502,15 @@ fn link(label: &str, to: &str) -> Block {
 
 /// Run a tool. Analyses also get a "show why" link to the reasoning graph; `explain_path` is the graph itself.
 pub fn call_tool(kg: &Kg, snap: &Snapshot, md: &MarketData, sd: &SalesData, name: &str, args: &Value, today: &str) -> Result<ToolOutput> {
+    call_tool_with(None, kg, snap, md, sd, name, args, today)
+}
+
+/// Like `call_tool`, with the decision database for the tools that read or save decisions.
+#[allow(clippy::too_many_arguments)]
+pub fn call_tool_with(db: Option<&rusqlite::Connection>, kg: &Kg, snap: &Snapshot, md: &MarketData, sd: &SalesData, name: &str, args: &Value, today: &str) -> Result<ToolOutput> {
+    if name == "propose_decision" || dss_tools::NEEDS_DB.contains(&name) {
+        return dss_tools::call(db, snap, md, name, args);
+    }
     if name == "explain_path" {
         return explain_tool(kg, args);
     }
@@ -1623,12 +1643,14 @@ mod tests {
             ("combined_scenario", json!({ "shocks": [{ "kind": "commodity", "target": "NaturalRubber", "percent": 15 }], "subsidy_markets": ["Germany"] })),
             ("explain_path", json!({ "from": "NaturalRubber", "to": "Golf" })),
             ("rank_options", json!({ "kind": "suppliers", "criteria": [{ "metric": "annual_spend", "weight": 3 }, { "metric": "lead_time_days", "weight": 1 }] })),
+            ("propose_decision", json!({ "name": "Pick", "kind": "suppliers", "items": ["Illustrative Battery Systems", "Northstar Seating"] })),
             ("list_entities", json!({ "kind": "models" })),
             ("list_entities", json!({ "kind": "markets" })),
             ("list_entities", json!({ "kind": "competitors" })),
         ];
         let covered: std::collections::BTreeSet<_> = samples.iter().map(|s| s.0).collect();
-        assert_eq!(covered, tools().iter().map(|t| t.name).collect(), "a sample for every tool");
+        let with_db: std::collections::BTreeSet<_> = dss_tools::NEEDS_DB.iter().copied().collect();
+        assert_eq!(covered.union(&with_db).copied().collect::<std::collections::BTreeSet<_>>(), tools().iter().map(|t| t.name).collect(), "a sample for every tool (the database tools are tested in dss_tools)");
         for (name, args) in samples {
             let out = call_tool(&snap.3, &snap.0, &snap.1, &snap.2, name, &args, TODAY).unwrap_or_else(|e| panic!("{name}: {e:#}"));
             assert!(!out.summary.is_empty() && !out.blocks.is_empty(), "{name}");
