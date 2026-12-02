@@ -10,8 +10,12 @@ trace and never recomputes it. AI only proposes; it never calculates.
 - **Alternatives**: rows of one resource kind (`suppliers`, `models`, `sites`) or typed in by hand.
 - **Criteria**: *measured* (a metric of the resource, values copied into the spec so a saved decision keeps
   the numbers it was made with) or *judged* (alternatives compared pairwise). Each has a direction, benefit or cost.
-- **Judgments**: `a_ij` on the Saaty scale, 1 to 9, reciprocals 1/2 to 1/9. Scope `criteria` compares criteria;
-  a criterion id compares alternatives under it. Stored as the upper triangle in spec order, so editing one cell
+- **Sub-criteria**: a criterion can have a `parent`, to any depth. A criterion with children is a *group*: it holds no values
+  and is not compared on the alternatives itself. Only leaves score the alternatives. Each group of siblings is weighted on its own
+  (its own AHP matrix and consistency check) and a leaf's overall weight is the product of the local weights down its path.
+  At most 15 siblings per group; no parent loops. A flat list is a tree with one level.
+- **Judgments**: `a_ij` on the Saaty scale, 1 to 9, reciprocals 1/2 to 1/9. Scope `criteria` compares the top-level criteria;
+  `sub:<group id>` compares the children of a group; a leaf's id compares the alternatives under it. Stored as the upper triangle in spec order, so editing one cell
   is one row. A judgment on a measured criterion overrides that derived cell and is marked.
 - **Runs**: every run keeps the spec, judgments, result and trace it used. One run per scenario can be marked final.
 
@@ -25,6 +29,7 @@ trace and never recomputes it. AI only proposes; it never calculates.
 | AHP synthesis | `score_i = sum_j w_j * local_ij` |
 | TOPSIS | vector normalisation, weighted matrix, ideal and anti-ideal points, `C = d- / (d+ + d-)` |
 | Weighted sum | benefit `x / max`, cost `min / x` |
+| Tree weights | local weights per sibling group (AHP, direct or rank), `w_leaf = product of local weights along its path`; entropy and CRITIC weight the leaves directly and groups add up their leaves |
 | Sensitivity | each weight moved by ±20% (others rescaled to sum 1); also the smallest change, up to 100%, that flips the winner |
 
 ## Weighting methods
@@ -46,7 +51,7 @@ All under `/api/dss`, behind login.
 | `POST /scenarios/{id}/run`, `GET /scenarios/{id}/runs`, `GET /runs/{id}`, `POST /runs/{id}/final` | runs |
 | `GET /ai/status`, `POST /ai/suggest`, `/ai/judge`, `/ai/explain` | AI assist |
 
-Result traces are tagged with `kind` (`weighting.kind`, `ranking_trace.kind`), not `method`, because the AHP trace has its own `method` field.
+Result traces are tagged with `kind` (`weighting.kind`, `ranking_trace.kind`), not `method`, because the AHP trace has its own `method` field. A criteria tree gives `weighting.kind = "tree"` (one `levels[]` entry per sibling group, plus `leaves[]` with the path and factors of each leaf) and `hierarchy[]` lists every node with its local and global weight; `criteria[]` stays the leaves.
 
 ## AI assist
 
