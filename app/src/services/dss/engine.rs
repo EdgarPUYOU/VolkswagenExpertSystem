@@ -15,6 +15,45 @@ pub enum WeightingTrace {
     Entropy(EntropyTrace),
     Critic(CriticTrace),
     Hybrid { subjective: Box<WeightingTrace>, objective: Box<WeightingTrace>, blend: BlendTrace },
+    /// Criteria arranged as a tree: one weighting per group of siblings, multiplied down each path.
+    Tree { method: String, levels: Vec<LevelTrace>, leaves: Vec<LeafWeight> },
+}
+
+/// The weighting of one group of siblings (the top level when `parent` is None).
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct LevelTrace {
+    pub parent: Option<String>,
+    pub scope: String,
+    pub ids: Vec<String>,
+    pub labels: Vec<String>,
+    pub local_weights: Vec<f64>,
+    /// The AHP working for this group; None for direct and rank weights.
+    pub ahp: Option<AhpTrace>,
+    pub judged_pairs: usize,
+    pub total_pairs: usize,
+}
+
+/// How a leaf's global weight is built: the local weight at each step of its path, multiplied.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct LeafWeight {
+    pub id: String,
+    /// Ids from the top-level ancestor down to the leaf itself.
+    pub path: Vec<String>,
+    pub factors: Vec<f64>,
+    pub weight: f64,
+}
+
+/// One criterion of the tree with its weight among its siblings and overall.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct NodeOut {
+    pub id: String,
+    pub label: String,
+    pub parent: Option<String>,
+    pub depth: usize,
+    pub is_leaf: bool,
+    pub direction: Direction,
+    pub local_weight: f64,
+    pub global_weight: f64,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -112,7 +151,10 @@ pub struct Comparison {
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct DssResult {
+    /// The leaf criteria, which score the alternatives, with their overall weight.
     pub criteria: Vec<CriterionOut>,
+    /// Every criterion in tree order, parents before children (a flat list is all leaves at depth 0).
+    pub hierarchy: Vec<NodeOut>,
     pub weighting: WeightingTrace,
     pub local: Vec<LocalTrace>,
     pub ranking_method: RankingMethod,
@@ -141,16 +183,10 @@ fn indexed(judgments: &[Judgment], scope: &str, ids: &[&str]) -> Result<Vec<(usi
 
 /// Check one judgment against a spec: known scope, known items, a real pair, a value on the scale.
 pub fn check_judgment(spec: &DssSpec, j: &Judgment) -> Result<()> {
-    let crits = criterion_ids(spec);
-    let alts: Vec<&str> = spec.alternatives.iter().map(|a| a.id.as_str()).collect();
-    let items = if j.scope == CRITERIA_SCOPE {
-        &crits
-    } else if crits.contains(&j.scope.as_str()) {
-        &alts
-    } else {
-        return bad(format!("judgment scope '{}' is not a criterion", j.scope));
+    let Some(items) = spec.scope_items(&j.scope) else {
+        return bad(format!("judgment scope '{}' is not something that is compared", j.scope));
     };
-    if !items.contains(&j.i.as_str()) || !items.contains(&j.j.as_str()) {
+    if !items.iter().any(|(id, _)| *id == j.i) || !items.iter().any(|(id, _)| *id == j.j) {
         return bad(format!("judgment {} vs {} in '{}' names an unknown item", j.i, j.j, j.scope));
     }
     ahp::matrix_from_judgments(2, &[(0, 1, j.value)]).map_err(|_| crate::services::finance::BadRequest(format!("judgment {} vs {} must be a different pair with a value from 1/9 to 9", j.i, j.j)))?;
@@ -173,8 +209,31 @@ pub fn validate(spec: &DssSpec, judgments: &[Judgment]) -> Result<()> {
         return bad("alternative ids must be non-empty and unique");
     }
     let crits: Vec<&str> = spec.criteria.iter().map(|c| c.id.as_str()).collect();
-    if !unique(&crits) || crits.contains(&CRITERIA_SCOPE) {
-        return bad("criterion ids must be non-empty, unique and not 'criteria'");
+    if !unique(&crits) || crits.contains(&CRITERIA_SCOPE) || crits.iter().any(|c| c.contains(':')) {
+        return bad("criterion ids must be non-empty, unique, not 'criteria' and without ':'");
+    }
+    for c in &spec.criteria {
+        if let Some(p) = &c.parent {
+            if !crits.contains(&p.as_str()) {
+                return bad(format!("criterion '{}' sits under '{p}', which does not exist", c.label));
+            }
+            if *p == c.id {
+                return bad(format!("criterion '{}' cannot be its own parent", c.label));
+            }
+        }
+        // walking up more steps than there are criteria means the parents loop
+        let mut at = c;
+        let mut steps = 0;
+        while let Some(p) = &at.parent {
+            steps += 1;
+            if steps > spec.criteria.len() {
+                return bad(format!("criterion '{}' is part of a parent loop", c.label));
+            }
+            at = spec.criteria.iter().find(|x| &x.id == p).expect("parents checked above");
+        }
+        if spec.is_group(&c.id) && c.is_measured() {
+            return bad(format!("'{}' has sub-criteria, so it cannot hold values of its own", c.label));
+        }
     }
     for c in &spec.criteria {
         if c.is_measured() {
@@ -186,14 +245,14 @@ pub fn validate(spec: &DssSpec, judgments: &[Judgment]) -> Result<()> {
             }
         }
     }
-    let mut scopes: Vec<&str> = crits.clone();
-    scopes.push(CRITERIA_SCOPE);
-    if let Some(j) = judgments.iter().find(|j| !scopes.contains(&j.scope.as_str())) {
-        return bad(format!("judgment scope '{}' is not a criterion", j.scope));
+    let mut scopes: Vec<String> = vec![CRITERIA_SCOPE.to_string()];
+    scopes.extend(spec.criteria.iter().map(|c| if spec.is_group(&c.id) { DssSpec::scope_of(Some(&c.id)) } else { c.id.clone() }));
+    if let Some(j) = judgments.iter().find(|j| !scopes.contains(&j.scope)) {
+        return bad(format!("judgment scope '{}' is not something that is compared", j.scope));
     }
-    for scope in scopes {
-        let items = if scope == CRITERIA_SCOPE { &crits } else { &alts };
-        ahp::matrix_from_judgments(items.len(), &indexed(judgments, scope, items)?)?;
+    for scope in &scopes {
+        let items: Vec<&str> = spec.scope_items(scope).unwrap_or_default().into_iter().map(|(id, _)| id).collect();
+        ahp::matrix_from_judgments(items.len(), &indexed(judgments, scope, &items)?)?;
     }
     Ok(())
 }
@@ -256,7 +315,10 @@ fn local_trace(spec: &DssSpec, c: &Criterion, judgments: &[Judgment]) -> Result<
 
 /// Everything the weighting and ranking steps read, computed once.
 struct Ctx<'a> {
+    /// The leaf criteria only: what scores the alternatives.
     spec: &'a DssSpec,
+    /// The whole criteria tree, for weighting.
+    full: &'a DssSpec,
     judgments: &'a [Judgment],
     /// local[criterion] is None when the alternatives cannot be compared pairwise (too many).
     locals: Vec<Option<LocalTrace>>,
@@ -289,6 +351,9 @@ fn weight_vector(w: &WeightingSpec, cx: &Ctx, warnings: &mut Vec<String>) -> Res
     let by_id = |map: &BTreeMap<String, f64>| -> Result<Vec<f64>> {
         ids.iter().map(|id| map.get(*id).copied().ok_or_else(|| crate::services::finance::BadRequest(format!("no weight given for criterion '{id}'")).into())).collect()
     };
+    if cx.full.is_tree() && matches!(w, WeightingSpec::Ahp | WeightingSpec::Direct { .. } | WeightingSpec::Rank { .. }) {
+        return tree_weights(w, cx, warnings);
+    }
     Ok(match w {
         WeightingSpec::Ahp => {
             let given = indexed(cx.judgments, CRITERIA_SCOPE, &ids)?;
@@ -336,6 +401,137 @@ fn weight_vector(w: &WeightingSpec, cx: &Ctx, warnings: &mut Vec<String>) -> Res
             (blend.weights.clone(), WeightingTrace::Hybrid { subjective: Box::new(st), objective: Box::new(ot), blend })
         }
     })
+}
+
+/// Weights for a criteria tree: weight each group of siblings on its own, then multiply down every path.
+fn tree_weights(w: &WeightingSpec, cx: &Ctx, warnings: &mut Vec<String>) -> Result<(Vec<f64>, WeightingTrace)> {
+    let full = cx.full;
+    // groups of siblings, parents before children
+    let mut sets: Vec<Option<String>> = vec![None];
+    let mut stack: Vec<usize> = full.children(None).into_iter().rev().collect();
+    let mut tree_order: Vec<usize> = Vec::new();
+    while let Some(i) = stack.pop() {
+        tree_order.push(i);
+        if full.is_group(&full.criteria[i].id) {
+            sets.push(Some(full.criteria[i].id.clone()));
+            stack.extend(full.children(Some(&full.criteria[i].id)).into_iter().rev());
+        }
+    }
+    let mut levels = Vec::new();
+    for parent in &sets {
+        let kids = full.children(parent.as_deref());
+        let ids: Vec<&str> = kids.iter().map(|i| full.criteria[*i].id.as_str()).collect();
+        let labels: Vec<String> = kids.iter().map(|i| full.criteria[*i].label.clone()).collect();
+        let scope = DssSpec::scope_of(parent.as_deref());
+        let group_label = parent.as_ref().map(|p| full.criteria.iter().find(|c| &c.id == p).map_or(p.as_str(), |c| c.label.as_str()).to_string());
+        let (name_pairs, name_check) = match &group_label {
+            None => ("Criteria comparison".to_string(), "the criteria".to_string()),
+            Some(g) => (format!("Sub-criteria of '{g}'"), format!("the sub-criteria of '{g}'")),
+        };
+        let total_pairs = ids.len() * (ids.len() - 1) / 2;
+        if let (Some(g), 1) = (&group_label, ids.len()) {
+            warnings.push(format!("'{g}' has only one sub-criterion, so it passes its whole weight down; add another or merge them"));
+        }
+        let (local_weights, ahp_trace, judged) = match w {
+            WeightingSpec::Ahp => {
+                let given = indexed(cx.judgments, &scope, &ids)?;
+                let t = ahp::analyze(&labels, ahp::matrix_from_judgments(ids.len(), &given)?, full.priority)?;
+                pairs_warning(&name_pairs, given.len(), total_pairs, warnings);
+                consistency_warning(&name_check, &t, warnings);
+                (t.weights.clone(), Some(t), given.len())
+            }
+            WeightingSpec::Direct { weights } => (weights::direct(&by_id_f(&ids, weights)?)?.weights, None, 0),
+            WeightingSpec::Rank { scheme, ranks } => {
+                let r = ids
+                    .iter()
+                    .map(|id| ranks.get(*id).copied().ok_or_else(|| crate::services::finance::BadRequest(format!("no rank given for criterion '{id}'"))))
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                (weights::rank_based(*scheme, &r)?.weights, None, 0)
+            }
+            _ => unreachable!("only subjective methods reach the tree"),
+        };
+        levels.push(LevelTrace {
+            parent: parent.clone(),
+            scope,
+            ids: ids.iter().map(|s| s.to_string()).collect(),
+            labels,
+            local_weights,
+            ahp: ahp_trace,
+            judged_pairs: judged,
+            total_pairs,
+        });
+    }
+    let local_of = |id: &str| -> f64 {
+        levels.iter().find_map(|l| l.ids.iter().position(|x| x == id).map(|k| l.local_weights[k])).unwrap_or(0.0)
+    };
+    let mut leaves = Vec::new();
+    for i in &tree_order {
+        let c = &full.criteria[*i];
+        if full.is_group(&c.id) {
+            continue;
+        }
+        let mut path = vec![c.id.clone()];
+        let mut at = c;
+        while let Some(p) = &at.parent {
+            path.insert(0, p.clone());
+            at = full.criteria.iter().find(|x| &x.id == p).expect("validated");
+        }
+        let factors: Vec<f64> = path.iter().map(|id| local_of(id)).collect();
+        leaves.push(LeafWeight { id: c.id.clone(), weight: factors.iter().product(), path, factors });
+    }
+    // the engine's leaf order is spec order, which tree order may not match
+    let weights: Vec<f64> = full.leaves().into_iter().map(|i| leaves.iter().find(|l| l.id == full.criteria[i].id).map_or(0.0, |l| l.weight)).collect();
+    let method = match w {
+        WeightingSpec::Ahp => "ahp",
+        WeightingSpec::Direct { .. } => "direct",
+        _ => "rank",
+    };
+    Ok((weights, WeightingTrace::Tree { method: method.into(), levels, leaves }))
+}
+
+fn by_id_f(ids: &[&str], map: &BTreeMap<String, f64>) -> Result<Vec<f64>> {
+    ids.iter().map(|id| map.get(*id).copied().ok_or_else(|| crate::services::finance::BadRequest(format!("no weight given for criterion '{id}'")).into())).collect()
+}
+
+/// Every criterion in tree order with its weight among siblings and overall.
+fn hierarchy(full: &DssSpec, leaf_weights: &[f64]) -> Vec<NodeOut> {
+    let leaf_ids: Vec<&str> = full.leaves().into_iter().map(|i| full.criteria[i].id.as_str()).collect();
+    let leaf_weight = |id: &str| leaf_ids.iter().position(|x| *x == id).map_or(0.0, |k| leaf_weights[k]);
+    // overall weight of a node: the leaves at or below it
+    fn below(full: &DssSpec, id: &str, leaf_weight: &dyn Fn(&str) -> f64) -> f64 {
+        if !full.is_group(id) {
+            return leaf_weight(id);
+        }
+        full.children(Some(id)).into_iter().map(|i| below(full, &full.criteria[i].id, leaf_weight)).sum()
+    }
+    let mut out = Vec::new();
+    fn walk(full: &DssSpec, parent: Option<&str>, depth: usize, parent_weight: f64, leaf_weight: &dyn Fn(&str) -> f64, out: &mut Vec<NodeOut>) {
+        for i in full.children(parent) {
+            let c = &full.criteria[i];
+            let global = below(full, &c.id, leaf_weight);
+            out.push(NodeOut {
+                id: c.id.clone(),
+                label: c.label.clone(),
+                parent: parent.map(String::from),
+                depth,
+                is_leaf: !full.is_group(&c.id),
+                direction: c.direction,
+                local_weight: if parent_weight > 0.0 { global / parent_weight } else { 0.0 },
+                global_weight: global,
+            });
+            walk(full, Some(&c.id), depth + 1, global, leaf_weight, out);
+        }
+    }
+    let total: f64 = leaf_weights.iter().sum();
+    walk(full, None, 0, if total > 0.0 { total } else { 1.0 }, &leaf_weight, &mut out);
+    out
+}
+
+/// The criteria that score the alternatives: groups dropped, parents cleared.
+fn leaf_view(full: &DssSpec) -> DssSpec {
+    let mut spec = full.clone();
+    spec.criteria = full.leaves().into_iter().map(|i| Criterion { parent: None, ..full.criteria[i].clone() }).collect();
+    spec
 }
 
 fn run_ranking(method: RankingMethod, w: &[f64], cx: &Ctx) -> Result<(Vec<f64>, RankingTrace)> {
@@ -422,8 +618,10 @@ fn sensitivity(w: &[f64], base_scores: &[f64], cx: &Ctx) -> Result<Sensitivity> 
     Ok(Sensitivity { delta: SENSITIVITY_DELTA, margin, stable: rows.iter().all(|r| !r.winner_changes), rows })
 }
 
-pub fn evaluate(spec: &DssSpec, judgments: &[Judgment]) -> Result<DssResult> {
-    validate(spec, judgments)?;
+pub fn evaluate(full: &DssSpec, judgments: &[Judgment]) -> Result<DssResult> {
+    validate(full, judgments)?;
+    let leaf_spec = leaf_view(full);
+    let spec = &leaf_spec;
     let mut warnings = Vec::new();
 
     let mut locals = Vec::new();
@@ -463,7 +661,7 @@ pub fn evaluate(spec: &DssSpec, judgments: &[Judgment]) -> Result<DssResult> {
         })
         .collect();
     let benefit: Vec<bool> = spec.criteria.iter().map(|c| !c.is_measured() || c.direction == Direction::Benefit).collect();
-    let cx = Ctx { spec, judgments, locals, local_errors, scores, benefit };
+    let cx = Ctx { spec, full, judgments, locals, local_errors, scores, benefit };
 
     let (w, weighting) = weight_vector(&spec.weighting, &cx, &mut warnings)?;
     let (rank_scores, ranking_trace) = run_ranking(spec.ranking, &w, &cx)?;
@@ -515,6 +713,7 @@ pub fn evaluate(spec: &DssSpec, judgments: &[Judgment]) -> Result<DssResult> {
 
     Ok(DssResult {
         criteria: spec.criteria.iter().zip(&w).map(|(c, w)| CriterionOut { id: c.id.clone(), label: c.label.clone(), direction: c.direction, weight: *w }).collect(),
+        hierarchy: hierarchy(full, &w),
         weighting,
         local: cx.locals.into_iter().flatten().collect(),
         ranking_method: spec.ranking,
@@ -541,11 +740,19 @@ mod tests {
             direction: dir,
             unit: None,
             metric: None,
+            parent: None,
             values: vals.iter().map(|(k, v)| (k.to_string(), *v)).collect(),
         }
     }
+    fn under(mut c: Criterion, parent: &str) -> Criterion {
+        c.parent = Some(parent.into());
+        c
+    }
+    fn group(id: &str) -> Criterion {
+        manual(id)
+    }
     fn manual(id: &str) -> Criterion {
-        Criterion { id: id.into(), label: id.to_uppercase(), direction: Direction::Benefit, unit: None, metric: None, values: BTreeMap::new() }
+        Criterion { id: id.into(), label: id.to_uppercase(), direction: Direction::Benefit, unit: None, metric: None, parent: None, values: BTreeMap::new() }
     }
     fn direct(pairs: &[(&str, f64)]) -> WeightingSpec {
         WeightingSpec::Direct { weights: pairs.iter().map(|(k, v)| (k.to_string(), *v)).collect() }
@@ -876,5 +1083,269 @@ mod tests {
         assert_eq!(v["weighting"]["kind"], "direct");
         assert_eq!(v["ranking_trace"]["kind"], "ahp_synthesis");
         assert!(v["local"][0]["ahp"]["col_sums"].is_array());
+    }
+
+    // ---------------------------------------------------------------- sub-criteria
+
+    /// cost (group) -> price, upkeep ; quality. Two alternatives.
+    ///   price  benefit 3 vs 1  -> local .75/.25
+    ///   upkeep benefit 1 vs 1  -> local .5/.5
+    ///   quality judged x vs y = 1/3 -> local .25/.75
+    fn tree() -> DssSpec {
+        DssSpec {
+            alternatives: vec![alt("x"), alt("y")],
+            criteria: vec![
+                group("cost"),
+                under(measured("price", Direction::Benefit, &[("x", 3.0), ("y", 1.0)]), "cost"),
+                under(measured("upkeep", Direction::Benefit, &[("x", 1.0), ("y", 1.0)]), "cost"),
+                manual("quality"),
+            ],
+            weighting: WeightingSpec::Direct { weights: BTreeMap::from([("cost".into(), 6.0), ("quality".into(), 4.0), ("price".into(), 3.0), ("upkeep".into(), 1.0)]) },
+            ranking: RankingMethod::AhpSynthesis,
+            priority: ahp::PriorityMethod::Eigenvector,
+        }
+    }
+    fn tree_judgments() -> Vec<Judgment> {
+        vec![j("quality", "x", "y", 1.0 / 3.0)]
+    }
+
+    #[test]
+    fn leaf_weights_multiply_the_local_weights_along_each_path() {
+        let r = evaluate(&tree(), &tree_judgments()).unwrap();
+        let w = |id: &str| r.criteria.iter().find(|c| c.id == id).unwrap().weight;
+        assert!(close(w("price"), 0.6 * 0.75) && close(w("upkeep"), 0.6 * 0.25) && close(w("quality"), 0.4));
+        assert_eq!(r.criteria.len(), 3, "only leaves score the alternatives");
+        assert!(close(score_of(&r, "x"), 0.45 * 0.75 + 0.15 * 0.5 + 0.4 * 0.25));
+        assert!(close(score_of(&r, "y"), 0.45 * 0.25 + 0.15 * 0.5 + 0.4 * 0.75));
+        assert!(close(score_of(&r, "x") + score_of(&r, "y"), 1.0));
+        assert_eq!(r.ranking[0].id, "x");
+    }
+
+    #[test]
+    fn the_hierarchy_lists_every_node_with_local_and_global_weight() {
+        let r = evaluate(&tree(), &tree_judgments()).unwrap();
+        let ids: Vec<&str> = r.hierarchy.iter().map(|n| n.id.as_str()).collect();
+        assert_eq!(ids, vec!["cost", "price", "upkeep", "quality"], "parents come before their children");
+        let n = |id: &str| r.hierarchy.iter().find(|n| n.id == id).unwrap();
+        assert!(!n("cost").is_leaf && n("price").is_leaf);
+        assert_eq!((n("cost").depth, n("price").depth, n("quality").depth), (0, 1, 0));
+        assert!(close(n("cost").local_weight, 0.6) && close(n("cost").global_weight, 0.6));
+        assert!(close(n("price").local_weight, 0.75) && close(n("price").global_weight, 0.45));
+        assert_eq!(n("price").parent.as_deref(), Some("cost"));
+        assert!(close(n("cost").global_weight, n("price").global_weight + n("upkeep").global_weight), "a group weighs what its leaves weigh");
+    }
+
+    #[test]
+    fn a_flat_list_has_a_flat_hierarchy_and_the_old_trace() {
+        let r = evaluate(&xy(), &[]).unwrap();
+        assert_eq!(r.hierarchy.len(), 2);
+        assert!(r.hierarchy.iter().all(|n| n.is_leaf && n.depth == 0 && close(n.local_weight, n.global_weight)));
+        assert!(matches!(r.weighting, WeightingTrace::Direct(_)));
+    }
+
+    #[test]
+    fn ahp_makes_one_matrix_per_sibling_group_each_with_its_own_check() {
+        let mut s = tree();
+        s.weighting = WeightingSpec::Ahp;
+        let mut js = tree_judgments();
+        js.push(j(CRITERIA_SCOPE, "cost", "quality", 3.0));
+        js.push(j("sub:cost", "price", "upkeep", 2.0));
+        let r = evaluate(&s, &js).unwrap();
+        let WeightingTrace::Tree { levels, leaves, .. } = &r.weighting else { panic!("{:?}", r.weighting) };
+        assert_eq!(levels.len(), 2);
+        assert_eq!(levels[0].parent, None);
+        assert_eq!(levels[1].parent.as_deref(), Some("cost"));
+        assert!(close(levels[0].local_weights[0], 0.75));
+        assert!(close(levels[1].local_weights[0], 2.0 / 3.0));
+        assert!(levels.iter().all(|l| l.ahp.as_ref().is_some_and(|a| a.consistent)));
+        let price = leaves.iter().find(|l| l.id == "price").unwrap();
+        assert_eq!(price.path, vec!["cost", "price"]);
+        assert!(close(price.factors[0], 0.75) && close(price.factors[1], 2.0 / 3.0));
+        assert!(close(price.weight, 0.5));
+        assert!(close(r.criteria.iter().find(|c| c.id == "upkeep").unwrap().weight, 0.25));
+        assert!(close(r.criteria.iter().find(|c| c.id == "quality").unwrap().weight, 0.25));
+    }
+
+    #[test]
+    fn nesting_has_no_depth_limit() {
+        // a chain n0 > n1 > ... > n7, each group also has a leaf sibling
+        let mut s = DssSpec { alternatives: vec![alt("x"), alt("y")], criteria: vec![], weighting: WeightingSpec::Ahp, ranking: RankingMethod::Saw, priority: Default::default() };
+        let depth = 8;
+        for d in 0..depth {
+            let mut g = group(&format!("n{d}"));
+            if d > 0 {
+                g.parent = Some(format!("n{}", d - 1));
+            }
+            s.criteria.push(g);
+            let mut leaf = measured(&format!("leaf{d}"), Direction::Benefit, &[("x", 2.0), ("y", 1.0)]);
+            leaf.parent = Some(format!("n{d}"));
+            s.criteria.push(leaf);
+        }
+        let mut last = measured("deepest", Direction::Benefit, &[("x", 1.0), ("y", 2.0)]);
+        last.parent = Some(format!("n{}", depth - 1));
+        s.criteria.push(last);
+        let r = evaluate(&s, &[]).unwrap();
+        let total: f64 = r.criteria.iter().map(|c| c.weight).sum();
+        assert!(close(total, 1.0), "{total}");
+        let deepest = r.hierarchy.iter().find(|n| n.id == "deepest").unwrap();
+        assert_eq!(deepest.depth, depth);
+        // the top level has one group (weight 1); every group below has two equal children, so the weight halves at each of the 8 steps down
+        assert!(close(deepest.global_weight, 0.5f64.powi(depth as i32)), "{}", deepest.global_weight);
+        let WeightingTrace::Tree { levels, .. } = &r.weighting else { panic!() };
+        assert_eq!(levels.len(), depth + 1, "one matrix per group plus the top level");
+    }
+
+    #[test]
+    fn each_level_gets_its_own_consistency_warning() {
+        let mut s = tree();
+        s.criteria.push(under(measured("service", Direction::Benefit, &[("x", 1.0), ("y", 2.0)]), "cost"));
+        s.criteria.push(under(measured("fuel", Direction::Benefit, &[("x", 2.0), ("y", 1.0)]), "cost"));
+        s.weighting = WeightingSpec::Ahp;
+        // price > upkeep > service > price, contradictory inside the cost group
+        let js = vec![
+            j("sub:cost", "price", "upkeep", 9.0),
+            j("sub:cost", "upkeep", "service", 9.0),
+            j("sub:cost", "price", "service", 1.0 / 9.0),
+            j("quality", "x", "y", 3.0),
+        ];
+        let r = evaluate(&s, &js).unwrap();
+        let w = r.warnings.iter().find(|w| w.contains("inconsistent")).unwrap_or_else(|| panic!("{:?}", r.warnings));
+        assert!(w.to_lowercase().contains("cost"), "names the group: {w}");
+        let WeightingTrace::Tree { levels, .. } = &r.weighting else { panic!() };
+        assert!(levels[0].ahp.as_ref().unwrap().consistent, "the top level is fine");
+        assert!(!levels[1].ahp.as_ref().unwrap().consistent);
+    }
+
+    #[test]
+    fn unjudged_pairs_in_a_group_are_reported_per_group() {
+        let mut s = tree();
+        s.weighting = WeightingSpec::Ahp;
+        let r = evaluate(&s, &tree_judgments()).unwrap();
+        assert!(r.warnings.iter().any(|w| w.contains("not judged") && w.to_lowercase().contains("cost")), "{:?}", r.warnings);
+    }
+
+    #[test]
+    fn rank_weighting_works_per_sibling_group() {
+        let mut s = tree();
+        let ranks = [("cost", 1usize), ("quality", 2), ("price", 2), ("upkeep", 1)].iter().map(|(k, v)| (k.to_string(), *v)).collect();
+        s.weighting = WeightingSpec::Rank { scheme: RankScheme::Sum, ranks };
+        let r = evaluate(&s, &tree_judgments()).unwrap();
+        let n = |id: &str| r.hierarchy.iter().find(|n| n.id == id).unwrap();
+        assert!(close(n("cost").local_weight, 2.0 / 3.0) && close(n("quality").local_weight, 1.0 / 3.0));
+        assert!(close(n("upkeep").local_weight, 2.0 / 3.0), "ranks restart inside each group");
+        assert!(matches!(r.weighting, WeightingTrace::Tree { .. }));
+    }
+
+    #[test]
+    fn direct_weights_are_normalised_inside_each_group() {
+        let mut s = tree();
+        s.weighting = WeightingSpec::Direct { weights: BTreeMap::from([("cost".into(), 30.0), ("quality".into(), 10.0), ("price".into(), 1.0), ("upkeep".into(), 1.0)]) };
+        let r = evaluate(&s, &tree_judgments()).unwrap();
+        let n = |id: &str| r.hierarchy.iter().find(|n| n.id == id).unwrap();
+        assert!(close(n("cost").local_weight, 0.75) && close(n("price").local_weight, 0.5));
+        s.weighting = WeightingSpec::Direct { weights: BTreeMap::from([("cost".into(), 30.0), ("quality".into(), 10.0), ("price".into(), 1.0)]) };
+        assert!(evaluate(&s, &tree_judgments()).is_err(), "upkeep has no weight");
+    }
+
+    #[test]
+    fn entropy_weights_the_leaves_and_groups_add_up() {
+        let mut s = tree();
+        s.weighting = WeightingSpec::Entropy;
+        let r = evaluate(&s, &tree_judgments()).unwrap();
+        assert!(close(r.criteria.iter().map(|c| c.weight).sum::<f64>(), 1.0));
+        let n = |id: &str| r.hierarchy.iter().find(|n| n.id == id).unwrap();
+        assert!(close(n("cost").global_weight, n("price").global_weight + n("upkeep").global_weight));
+        assert!(close(n("price").local_weight, n("price").global_weight / n("cost").global_weight));
+        assert!(matches!(r.weighting, WeightingTrace::Entropy(_)));
+    }
+
+    #[test]
+    fn a_hybrid_blends_hierarchical_subjective_weights_with_leaf_data_weights() {
+        let mut s = tree();
+        s.weighting = WeightingSpec::Hybrid { subjective: Box::new(s.weighting.clone()), objective: Box::new(WeightingSpec::Entropy), alpha: 1.0 };
+        let r = evaluate(&s, &tree_judgments()).unwrap();
+        assert!(close(r.criteria.iter().find(|c| c.id == "price").unwrap().weight, 0.45), "alpha 1 keeps the subjective tree weights");
+    }
+
+    #[test]
+    fn a_group_with_one_child_passes_the_weight_through_with_a_warning() {
+        let s = DssSpec {
+            alternatives: vec![alt("x"), alt("y")],
+            criteria: vec![group("g"), under(measured("only", Direction::Benefit, &[("x", 2.0), ("y", 1.0)]), "g"), measured("other", Direction::Benefit, &[("x", 1.0), ("y", 2.0)])],
+            weighting: direct(&[("g", 1.0), ("other", 1.0), ("only", 1.0)]),
+            ranking: RankingMethod::AhpSynthesis,
+            priority: Default::default(),
+        };
+        let r = evaluate(&s, &[]).unwrap();
+        assert!(close(r.criteria.iter().find(|c| c.id == "only").unwrap().weight, 0.5));
+        assert!(r.warnings.iter().any(|w| w.contains("only one sub-criterion")), "{:?}", r.warnings);
+    }
+
+    #[test]
+    fn invalid_trees_are_rejected() {
+        // a group cannot hold values
+        let mut s = tree();
+        s.criteria[0] = measured("cost", Direction::Cost, &[("x", 1.0), ("y", 2.0)]);
+        assert!(evaluate(&s, &tree_judgments()).is_err());
+        // unknown parent
+        let mut s = tree();
+        s.criteria[3].parent = Some("ghost".into());
+        assert!(evaluate(&s, &tree_judgments()).is_err());
+        // a criterion that is its own parent
+        let mut s = tree();
+        s.criteria[3].parent = Some("quality".into());
+        assert!(evaluate(&s, &tree_judgments()).is_err());
+        // a cycle: a > b > a
+        let mut s = tree();
+        s.criteria[0].parent = Some("price".into());
+        assert!(evaluate(&s, &tree_judgments()).is_err());
+        // ids may not clash with scopes
+        let mut s = tree();
+        s.criteria[3].id = "sub:bad".into();
+        s.weighting = direct(&[("cost", 1.0), ("price", 1.0), ("upkeep", 1.0), ("sub:bad", 1.0)]);
+        assert!(evaluate(&s, &[]).is_err());
+        // a group with no leaves anywhere below cannot happen, but a tree needs at least one leaf
+        let only_groups = DssSpec { criteria: vec![group("a")], ..tree() };
+        assert!(only_groups.criteria[0].parent.is_none());
+    }
+
+    #[test]
+    fn judgment_scopes_follow_the_tree() {
+        let s = tree();
+        assert!(check_judgment(&s, &j("sub:cost", "price", "upkeep", 2.0)).is_ok());
+        assert!(check_judgment(&s, &j(CRITERIA_SCOPE, "cost", "quality", 2.0)).is_ok());
+        assert!(check_judgment(&s, &j(CRITERIA_SCOPE, "price", "quality", 2.0)).is_err(), "price is not a top-level criterion");
+        assert!(check_judgment(&s, &j("sub:price", "x", "y", 2.0)).is_err(), "price is a leaf, not a group");
+        assert!(check_judgment(&s, &j("cost", "x", "y", 2.0)).is_err(), "cost is a group, not compared on the alternatives");
+        assert!(check_judgment(&s, &j("sub:cost", "price", "quality", 2.0)).is_err(), "quality is not a child of cost");
+        assert!(check_judgment(&s, &j("quality", "x", "y", 2.0)).is_ok());
+    }
+
+    #[test]
+    fn sensitivity_and_comparison_run_on_the_leaves() {
+        let r = evaluate(&tree(), &tree_judgments()).unwrap();
+        assert_eq!(r.sensitivity.rows.len(), 3);
+        assert!(r.sensitivity.rows.iter().all(|row| ["price", "upkeep", "quality"].contains(&row.criterion.as_str())));
+        assert_eq!(r.comparison.ranking.len(), 3);
+        assert_eq!(r.local.len(), 3);
+    }
+
+    #[test]
+    fn the_tree_spec_and_trace_round_trip_through_json() {
+        let raw = r#"{"alternatives":[{"id":"a","label":"A"},{"id":"b","label":"B"}],
+            "criteria":[{"id":"g","label":"G"},{"id":"l","label":"L","parent":"g","values":{"a":1,"b":2}}],
+            "weighting":{"method":"ahp"}}"#;
+        let s: DssSpec = serde_json::from_str(raw).unwrap();
+        assert_eq!(s.criteria[1].parent.as_deref(), Some("g"));
+        assert_eq!(s.criteria[0].parent, None);
+        let mut t = tree();
+        t.weighting = WeightingSpec::Ahp;
+        let r = evaluate(&t, &tree_judgments()).unwrap();
+        let v = serde_json::to_value(&r).unwrap();
+        assert_eq!(v["weighting"]["kind"], "tree");
+        assert!(v["weighting"]["levels"][0]["ahp"]["col_sums"].is_array());
+        assert!(v["hierarchy"][0]["global_weight"].is_number());
+        let back: DssResult = serde_json::from_value(v).unwrap();
+        assert_eq!(back.hierarchy.len(), 4);
     }
 }

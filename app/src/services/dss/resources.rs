@@ -191,6 +191,7 @@ pub fn build_spec(cat: &Catalogue, item_ids: &[String], metric_keys: &[String]) 
                 direction: m.direction,
                 unit: Some(m.unit.clone()),
                 metric: Some(m.key.clone()),
+                parent: None,
                 values: items.iter().map(|i| (i.id.clone(), i.values[&m.key])).collect(),
             })
             .collect(),

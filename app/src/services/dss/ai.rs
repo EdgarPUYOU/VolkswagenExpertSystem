@@ -5,7 +5,7 @@
 
 use super::engine::{self, DssResult};
 use super::resources::Catalogue;
-use super::{Direction, DssSpec, Judgment, JudgmentSource, CRITERIA_SCOPE};
+use super::{Direction, DssSpec, Judgment, JudgmentSource, CRITERIA_SCOPE, SUB_PREFIX};
 use crate::services::finance::bad;
 use crate::services::llm::ChatBackend;
 use anyhow::Result;
@@ -168,15 +168,9 @@ pub async fn suggest<B: ChatBackend>(backend: Option<&B>, model: &str, goal: &st
 
 // ---------------------------------------------------------------- judge
 
-/// Items of a scope and their position, in spec order.
+/// Items of a scope in spec order: the top-level criteria, the children of a group, or the alternatives.
 fn items_of<'a>(spec: &'a DssSpec, scope: &str) -> Result<Vec<(&'a str, &'a str)>> {
-    if scope == CRITERIA_SCOPE {
-        Ok(spec.criteria.iter().map(|c| (c.id.as_str(), c.label.as_str())).collect())
-    } else if spec.criteria.iter().any(|c| c.id == scope) {
-        Ok(spec.alternatives.iter().map(|a| (a.id.as_str(), a.label.as_str())).collect())
-    } else {
-        bad(format!("'{scope}' is not a criterion"))
-    }
+    spec.scope_items(scope).ok_or_else(|| crate::services::finance::BadRequest(format!("'{scope}' is not something that is compared")).into())
 }
 
 fn parse_judgments(v: &Value, scope: &str, items: &[(&str, &str)]) -> Vec<Judgment> {
@@ -234,13 +228,14 @@ pub async fn judge<B: ChatBackend>(backend: Option<&B>, model: &str, goal: &str,
         }
     }
     let list: Vec<String> = items.iter().map(|(id, label)| format!("- {id}: {label}")).collect();
-    let (what, data) = if scope == CRITERIA_SCOPE {
-        let crit: Vec<String> = spec
-            .criteria
+    let (what, data) = if scope == CRITERIA_SCOPE || scope.starts_with(SUB_PREFIX) {
+        let crit: Vec<String> = items
             .iter()
+            .filter_map(|(id, _)| spec.criteria.iter().find(|c| c.id == *id))
             .map(|c| format!("- {}: {} [{}{}]", c.id, c.label, dir_word(c.direction), c.unit.as_ref().map(|u| format!(", unit {u}")).unwrap_or_default()))
             .collect();
-        ("how much more important the first criterion is than the second for the goal".to_string(), crit.join("\n"))
+        let within = scope.strip_prefix(SUB_PREFIX).and_then(|g| spec.criteria.iter().find(|c| c.id == g)).map(|g| format!(" within the group '{}'", g.label)).unwrap_or_default();
+        (format!("how much more important the first criterion is than the second{within} for the goal"), crit.join("\n"))
     } else {
         let c = spec.criteria.iter().find(|c| c.id == scope).expect("scope checked above");
         let table = if c.is_measured() {
@@ -389,8 +384,8 @@ mod tests {
         DssSpec {
             alternatives: ["a", "b", "c"].iter().map(|i| Alternative { id: i.to_string(), label: i.to_uppercase(), iri: None }).collect(),
             criteria: vec![
-                Criterion { id: "spend".into(), label: "Spend".into(), direction: Direction::Cost, unit: Some("EUR".into()), metric: None, values: vals(100.0, 50.0, 25.0) },
-                Criterion { id: "trust".into(), label: "Trust".into(), direction: Direction::Benefit, unit: None, metric: None, values: BTreeMap::new() },
+                Criterion { id: "spend".into(), label: "Spend".into(), direction: Direction::Cost, unit: Some("EUR".into()), metric: None, parent: None, values: vals(100.0, 50.0, 25.0) },
+                Criterion { id: "trust".into(), label: "Trust".into(), direction: Direction::Benefit, unit: None, metric: None, parent: None, values: BTreeMap::new() },
             ],
             weighting: WeightingSpec::Ahp,
             ranking: RankingMethod::AhpSynthesis,
@@ -533,6 +528,42 @@ mod tests {
         assert!(judge(NONE, "m", "x", &spec(), "ghost").await.is_err(), "unknown scope");
     }
 
+    fn tree() -> DssSpec {
+        let mut s = spec();
+        s.criteria = vec![
+            Criterion { id: "cost".into(), label: "Cost".into(), direction: Direction::Cost, unit: None, metric: None, parent: None, values: BTreeMap::new() },
+            Criterion { id: "price".into(), label: "Price".into(), direction: Direction::Cost, unit: Some("EUR".into()), metric: None, parent: Some("cost".into()), values: BTreeMap::from([("a".to_string(), 3.0), ("b".to_string(), 2.0), ("c".to_string(), 1.0)]) },
+            Criterion { id: "upkeep".into(), label: "Upkeep".into(), direction: Direction::Cost, unit: None, metric: None, parent: Some("cost".into()), values: BTreeMap::new() },
+            Criterion { id: "trust".into(), label: "Trust".into(), direction: Direction::Benefit, unit: None, metric: None, parent: None, values: BTreeMap::new() },
+        ];
+        s
+    }
+
+    #[tokio::test]
+    async fn judge_compares_the_children_of_a_group_and_only_the_top_level_at_the_top() {
+        let m = Script::says(&[r#"{"judgments":[{"i":"upkeep","j":"price","value":3,"reason":"running cost dominates"},{"i":"price","j":"trust","value":2,"reason":"not a sibling"}]}"#]);
+        let d = judge(Some(&m), "m", "Keep cost low", &tree(), "sub:cost").await.unwrap();
+        assert_eq!(d.judgments.len(), 1, "trust is not a child of cost, so that pair is dropped");
+        let x = &d.judgments[0];
+        assert_eq!((x.scope.as_str(), x.i.as_str(), x.j.as_str()), ("sub:cost", "price", "upkeep"));
+        assert!(close(x.value, 1.0 / 3.0), "reversed pair becomes a reciprocal in child order");
+        let p = m.prompt();
+        assert!(p.contains("Price") && p.contains("Upkeep") && p.contains("Cost") && !p.contains("Trust"), "{p}");
+
+        let m2 = Script::says(&[r#"{"judgments":[{"i":"cost","j":"trust","value":4,"reason":"budget"},{"i":"price","j":"trust","value":9,"reason":"nested"}]}"#]);
+        let top = judge(Some(&m2), "m", "g", &tree(), CRITERIA_SCOPE).await.unwrap();
+        assert_eq!(top.judgments.len(), 1);
+        assert!(!m2.prompt().contains("Upkeep"), "sub-criteria are not compared at the top");
+    }
+
+    #[tokio::test]
+    async fn judge_rejects_scopes_that_do_not_exist_in_the_tree() {
+        assert!(judge(NONE, "m", "g", &tree(), "sub:price").await.is_err(), "price is a leaf");
+        assert!(judge(NONE, "m", "g", &tree(), "cost").await.is_err(), "cost is a group");
+        let d = judge(NONE, "m", "g", &tree(), "price").await.unwrap();
+        assert_eq!(d.via, "metrics", "a measured leaf still derives from its values");
+    }
+
     // ---- explain
 
     fn result() -> DssResult {
@@ -572,7 +603,7 @@ mod tests {
     #[tokio::test]
     async fn explain_template_mentions_warnings_and_instability() {
         let mut s = spec();
-        s.criteria.push(Criterion { id: "x".into(), label: "X".into(), direction: Direction::Benefit, unit: None, metric: None, values: BTreeMap::new() });
+        s.criteria.push(Criterion { id: "x".into(), label: "X".into(), direction: Direction::Benefit, unit: None, metric: None, parent: None, values: BTreeMap::new() });
         s.weighting = WeightingSpec::Ahp;
         let js = [
             Judgment { scope: CRITERIA_SCOPE.into(), i: "spend".into(), j: "trust".into(), value: 9.0, source: JudgmentSource::Manual, note: None },

@@ -52,7 +52,7 @@ fn add_own_criteria(spec: &mut DssSpec, own: &[NewCriterion]) -> Result<()> {
             id = format!("{base}_{n}");
             n += 1;
         }
-        spec.criteria.push(Criterion { id, label: label.to_string(), direction: c.direction, unit: None, metric: None, values: Default::default() });
+        spec.criteria.push(Criterion { id, label: label.to_string(), direction: c.direction, unit: None, metric: None, parent: None, values: Default::default() });
     }
     Ok(())
 }

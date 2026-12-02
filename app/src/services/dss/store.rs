@@ -1,6 +1,6 @@
 //! SQLite persistence for DSS scenarios, judgments and runs.
 use super::engine::{self, DssResult};
-use super::{DssSpec, Judgment, JudgmentSource, CRITERIA_SCOPE};
+use super::{DssSpec, Judgment, JudgmentSource};
 use crate::services::finance::bad;
 use anyhow::{Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -158,16 +158,10 @@ pub fn list(conn: &Connection) -> Result<Vec<Summary>> {
     Ok(out)
 }
 
-/// Judgments are stored in the order the items appear in the spec (the upper triangle of the matrix).
+/// Judgments are stored in the order the items appear in their scope (the upper triangle of the matrix).
 fn canonical(spec: &DssSpec, j: &Judgment) -> (String, String, f64) {
-    let pos = |id: &str| -> usize {
-        if j.scope == CRITERIA_SCOPE {
-            spec.criteria.iter().position(|c| c.id == id)
-        } else {
-            spec.alternatives.iter().position(|a| a.id == id)
-        }
-        .unwrap_or(usize::MAX)
-    };
+    let items = spec.scope_items(&j.scope).unwrap_or_default();
+    let pos = |id: &str| items.iter().position(|(i, _)| *i == id).unwrap_or(usize::MAX);
     if pos(&j.i) <= pos(&j.j) { (j.i.clone(), j.j.clone(), j.value) } else { (j.j.clone(), j.i.clone(), 1.0 / j.value) }
 }
 
@@ -311,8 +305,8 @@ mod tests {
         DssSpec {
             alternatives: vec![Alternative { id: "x".into(), label: "X".into(), iri: None }, Alternative { id: "y".into(), label: "Y".into(), iri: None }],
             criteria: vec![
-                Criterion { id: "price".into(), label: "Price".into(), direction: Direction::Cost, unit: None, metric: None, values: vals(100.0, 50.0) },
-                Criterion { id: "fit".into(), label: "Fit".into(), direction: Direction::Benefit, unit: None, metric: None, values: BTreeMap::new() },
+                Criterion { id: "price".into(), label: "Price".into(), direction: Direction::Cost, unit: None, metric: None, parent: None, values: vals(100.0, 50.0) },
+                Criterion { id: "fit".into(), label: "Fit".into(), direction: Direction::Benefit, unit: None, metric: None, parent: None, values: BTreeMap::new() },
             ],
             weighting: WeightingSpec::Ahp,
             ranking: RankingMethod::AhpSynthesis,
@@ -502,6 +496,78 @@ mod tests {
         let b = run(&c, id, None).unwrap().summary.id;
         assert_eq!(runs(&c, id).unwrap().iter().map(|r| r.id).collect::<Vec<_>>(), vec![b, a]);
         assert_eq!(list(&c).unwrap()[0].runs, 2);
+    }
+
+    /// price and upkeep sit under the group "cost"; "fit" stays at the top.
+    fn tree_spec() -> DssSpec {
+        let mut s = spec();
+        let vals = |a: f64, b: f64| BTreeMap::from([("x".to_string(), a), ("y".to_string(), b)]);
+        s.criteria = vec![
+            Criterion { id: "cost".into(), label: "Cost".into(), direction: Direction::Cost, unit: None, metric: None, parent: None, values: BTreeMap::new() },
+            Criterion { id: "price".into(), label: "Price".into(), direction: Direction::Cost, unit: None, metric: None, parent: Some("cost".into()), values: vals(100.0, 50.0) },
+            Criterion { id: "upkeep".into(), label: "Upkeep".into(), direction: Direction::Cost, unit: None, metric: None, parent: Some("cost".into()), values: vals(5.0, 9.0) },
+            Criterion { id: "fit".into(), label: "Fit".into(), direction: Direction::Benefit, unit: None, metric: None, parent: None, values: BTreeMap::new() },
+        ];
+        s
+    }
+
+    #[test]
+    fn sub_criteria_judgments_are_stored_in_the_order_of_the_children() {
+        let c = db();
+        let mut n = new("T");
+        n.spec = tree_spec();
+        let id = create(&c, &n).unwrap();
+        put_judgments(&c, id, &[j("sub:cost", "upkeep", "price", 0.5), j("criteria", "fit", "cost", 3.0)]).unwrap();
+        let got = get(&c, id).unwrap().unwrap().judgments;
+        let sub = got.iter().find(|x| x.scope == "sub:cost").unwrap();
+        assert_eq!((sub.i.as_str(), sub.j.as_str()), ("price", "upkeep"), "children order, so the reciprocal is stored");
+        assert!((sub.value - 2.0).abs() < 1e-12);
+        let top = got.iter().find(|x| x.scope == "criteria").unwrap();
+        assert_eq!((top.i.as_str(), top.j.as_str()), ("cost", "fit"));
+        assert!((top.value - 1.0 / 3.0).abs() < 1e-12);
+        assert!(delete_judgment(&c, id, "sub:cost", "upkeep", "price").unwrap());
+    }
+
+    #[test]
+    fn judgments_of_a_scope_that_stops_existing_are_pruned() {
+        let c = db();
+        let mut n = new("T");
+        n.spec = tree_spec();
+        let id = create(&c, &n).unwrap();
+        put_judgments(&c, id, &[j("sub:cost", "price", "upkeep", 3.0), j("criteria", "cost", "fit", 2.0), j("price", "x", "y", 2.0)]).unwrap();
+        // flatten: price and upkeep come out of the group
+        let mut flat = tree_spec();
+        for cr in &mut flat.criteria {
+            cr.parent = None;
+        }
+        update(&c, id, &ScenarioPatch { spec: Some(flat), ..Default::default() }).unwrap();
+        let left: Vec<String> = get(&c, id).unwrap().unwrap().judgments.into_iter().map(|x| x.scope).collect();
+        assert_eq!(left.len(), 2, "sub:cost is gone, the other two stay: {left:?}");
+        assert!(!left.contains(&"sub:cost".to_string()));
+        // a leaf turned into a group loses its judgments on the alternatives
+        let mut grown = tree_spec();
+        grown.criteria.push(Criterion { id: "fit_a".into(), label: "A".into(), direction: Direction::Benefit, unit: None, metric: None, parent: Some("fit".into()), values: BTreeMap::new() });
+        let mut n2 = new("T2");
+        n2.spec = tree_spec();
+        let id2 = create(&c, &n2).unwrap();
+        put_judgments(&c, id2, &[j("fit", "x", "y", 4.0)]).unwrap();
+        update(&c, id2, &ScenarioPatch { spec: Some(grown), ..Default::default() }).unwrap();
+        assert!(get(&c, id2).unwrap().unwrap().judgments.is_empty());
+    }
+
+    #[test]
+    fn a_tree_decision_runs_and_keeps_its_hierarchy() {
+        let c = db();
+        let mut n = new("T");
+        n.spec = tree_spec();
+        n.spec.weighting = WeightingSpec::Ahp;
+        let id = create(&c, &n).unwrap();
+        put_judgments(&c, id, &[j("criteria", "cost", "fit", 3.0), j("sub:cost", "price", "upkeep", 2.0), j("fit", "x", "y", 3.0)]).unwrap();
+        let r = run(&c, id, None).unwrap();
+        assert_eq!(r.result.hierarchy.len(), 4);
+        let back = get_run(&c, r.summary.id).unwrap().unwrap();
+        assert_eq!(back.result.hierarchy.iter().find(|n| n.id == "price").unwrap().depth, 1);
+        assert_eq!(back.spec.criteria[1].parent.as_deref(), Some("cost"));
     }
 
     #[test]

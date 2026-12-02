@@ -25,6 +25,9 @@ use weights::RankScheme;
 /// comparison of alternatives under that criterion.
 pub const CRITERIA_SCOPE: &str = "criteria";
 
+/// Judgment scope for comparing the sub-criteria of one group: `sub:<group id>`.
+pub const SUB_PREFIX: &str = "sub:";
+
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum Direction {
@@ -56,11 +59,59 @@ pub struct Criterion {
     /// Measured value per alternative id. Empty means the criterion is judged by pairwise comparison.
     #[serde(default)]
     pub values: BTreeMap<String, f64>,
+    /// Id of the group this is a sub-criterion of. Depth is not limited. A criterion that has
+    /// children is a group: it holds no values and is not compared on the alternatives itself.
+    #[serde(default)]
+    pub parent: Option<String>,
 }
 
 impl Criterion {
     pub fn is_measured(&self) -> bool {
         !self.values.is_empty()
+    }
+}
+
+impl DssSpec {
+    /// Indexes into `criteria` of the children of `parent` (None = the top level), in spec order.
+    pub fn children(&self, parent: Option<&str>) -> Vec<usize> {
+        self.criteria.iter().enumerate().filter(|(_, c)| c.parent.as_deref() == parent).map(|(i, _)| i).collect()
+    }
+
+    pub fn is_group(&self, id: &str) -> bool {
+        self.criteria.iter().any(|c| c.parent.as_deref() == Some(id))
+    }
+
+    /// Any criterion with a parent makes the criteria a tree. Otherwise the list is flat.
+    pub fn is_tree(&self) -> bool {
+        self.criteria.iter().any(|c| c.parent.is_some())
+    }
+
+    /// Indexes of the criteria that carry the alternatives' scores (those with no children).
+    pub fn leaves(&self) -> Vec<usize> {
+        (0..self.criteria.len()).filter(|i| !self.is_group(&self.criteria[*i].id)).collect()
+    }
+
+    pub fn scope_of(parent: Option<&str>) -> String {
+        match parent {
+            None => CRITERIA_SCOPE.to_string(),
+            Some(g) => format!("{SUB_PREFIX}{g}"),
+        }
+    }
+
+    /// The `(id, label)` pairs a judgment scope compares, in spec order. None when the scope does not exist:
+    /// `criteria` compares the top level, `sub:<g>` the children of group g, a leaf id the alternatives.
+    pub fn scope_items(&self, scope: &str) -> Option<Vec<(&str, &str)>> {
+        if scope == CRITERIA_SCOPE {
+            return Some(self.children(None).into_iter().map(|i| (self.criteria[i].id.as_str(), self.criteria[i].label.as_str())).collect());
+        }
+        if let Some(g) = scope.strip_prefix(SUB_PREFIX) {
+            return if self.is_group(g) { Some(self.children(Some(g)).into_iter().map(|i| (self.criteria[i].id.as_str(), self.criteria[i].label.as_str())).collect()) } else { None };
+        }
+        let c = self.criteria.iter().find(|c| c.id == scope)?;
+        if self.is_group(&c.id) {
+            return None;
+        }
+        Some(self.alternatives.iter().map(|a| (a.id.as_str(), a.label.as_str())).collect())
     }
 }
 
