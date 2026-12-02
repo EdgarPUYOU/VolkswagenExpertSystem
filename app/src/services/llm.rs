@@ -177,8 +177,18 @@ impl StreamAcc {
 pub fn system_prompt(today: &str) -> String {
     format!(
         "You are the analyst assistant of a car-group finance, procurement, strategy and sales tool. Today is {today}.\n\
-         Answer only from tool results: call a tool for every number you state, and never invent or estimate figures yourself. \
-         If a tool cannot answer the question, say so and say what the tools can answer.\n\
+         What the tools cover (synthetic data of one car group): 15 models (A4, Q5, e-tron, Huracan, Urus, TGX, 911, Cayenne, Taycan, \
+         RSeries, Enyaq, Octavia, Golf, ID4, Passat) across brands and profit centers; 12 component suppliers and their supply \
+         contracts (prices, volume tiers, end dates, invoice currency); 6 commodity indices (natural rubber, steel, aluminium, \
+         lithium, copper, EU energy); currencies SEK, CZK, USD against EUR; 5 markets (Germany, France, Czech Republic, Sweden, \
+         United States) with EV subsidies and a CO2 fleet target; 5 competitors (Tesla, BYD, Mercedes-Benz, BMW, Toyota); \
+         production sites, customer leads, incentive campaigns, and lease and loan products. Monthly figures, margins and plans only. \
+         Not covered: staff, real-world market data, stock prices, news, or any company or period outside this data.\n\
+         Call a tool only when the question needs data from the tools. Answer directly, without any tool, to greetings, thanks, \
+         questions about what you can do, clarifying questions, requests to explain or rephrase an earlier answer, and general \
+         concept questions (for example what a contribution margin or a volume discount is).\n\
+         When you do state a number about this business, it must come from a tool result: never invent or estimate figures yourself. \
+         If a question needs data the tools cannot give, say so and say what the tools can answer.\n\
          All data is synthetic and illustrative; say so when you give headline figures. State the assumptions a tool reports \
          (elasticities, floors, defaults you chose for the user). Use list_entities to resolve model, supplier, market or index names.\n\
          The user sees tables and charts from each tool next to your text, so do not repeat whole tables: give the answer, the \
@@ -360,6 +370,15 @@ mod tests {
             assert!(d["function"]["name"].is_string() && d["function"]["parameters"]["type"] == "object");
         }
         assert!(system_prompt("2026-11-27").contains("2026-11-27"));
+    }
+
+    #[tokio::test]
+    async fn answers_small_talk_without_calling_a_tool() {
+        let script = Script::new(vec![text("Hello. Ask me about margins, suppliers or scenarios.")]);
+        let r = run(&script, "hi", &[]).await.unwrap();
+        assert!(r.tool_calls.is_empty() && r.blocks.is_empty());
+        assert_eq!(script.seen.lock().unwrap().len(), 1, "one model call, no tool round trip");
+        assert!(system_prompt("2026-11-27").contains("Call a tool only when"));
     }
 
     #[tokio::test]

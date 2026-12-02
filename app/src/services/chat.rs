@@ -1341,6 +1341,12 @@ pub fn plan(kg: &Kg, snap: &Snapshot, md: &MarketData, sd: &SalesData, message: 
     if lower.is_empty() || has_any(lower, &["help", "what can you", "what can i ask", "how do i use"]) {
         return Ok(Reply { text: help_text(), blocks: vec![], tool_calls: vec![], planner: "rules" });
     }
+    // small talk needs no query
+    let word = lower.trim_end_matches(|c: char| !c.is_alphanumeric());
+    if ["hi", "hello", "hey", "good morning", "good afternoon", "thanks", "thank you", "ok", "okay"].contains(&word) {
+        let text = if word.starts_with("thank") { "You're welcome. Ask another question any time.".to_string() } else { format!("Hello. {}", help_text()) };
+        return Ok(Reply { text, blocks: vec![], tool_calls: vec![], planner: "rules" });
+    }
     if has_any(lower, &["lead time", "lead-time", "leadtime"]) {
         if let Some(supplier) = find_supplier(snap, lower) {
             let factor = if has_any(lower, &["double", "twice", "2x"]) {
@@ -1611,6 +1617,18 @@ mod tests {
         let r = ask(&snap(), "what if lithium goes up?");
         assert_eq!(shocks_of(&r), vec![("commodity".to_string(), "Lithium".to_string(), 10.0)]);
         assert!(r.text.contains("assumed 10%"), "{}", r.text);
+    }
+
+    #[test]
+    fn small_talk_runs_no_tool() {
+        let (kg, mut conn) = crate::kg::load_for_test();
+        crate::seed::seed(&kg, &mut conn).unwrap();
+        let snap = Snapshot::load(&kg, &conn).unwrap();
+        let (md, sd) = (MarketData::load(&kg, &conn).unwrap(), SalesData::load(&kg, &conn).unwrap());
+        for m in ["hi", "Hello!", "thanks."] {
+            let r = plan(&kg, &snap, &md, &sd, m, "2026-11-27").unwrap();
+            assert!(r.tool_calls.is_empty() && !r.text.contains("did not understand"), "{m}");
+        }
     }
 
     #[test]
