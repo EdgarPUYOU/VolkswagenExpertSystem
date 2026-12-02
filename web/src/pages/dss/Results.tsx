@@ -1,12 +1,12 @@
 import { IconPlayerPlay, IconSparkles, IconStar, IconStarFilled } from '@tabler/icons-react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useState } from 'react'
-import { Bar, BarChart, CartesianGrid, Legend, XAxis, YAxis } from 'recharts'
+import { Bar, BarChart, CartesianGrid, XAxis, YAxis } from 'recharts'
 import { Markdown } from '@/components/chat/Markdown'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
-import { ChartContainer, ChartTooltip, ChartTooltipContent, type ChartConfig } from '@/components/ui/chart'
+import { ChartContainer, ChartLegend, ChartLegendContent, ChartTooltip, ChartTooltipContent, type ChartConfig } from '@/components/ui/chart'
 import { Input } from '@/components/ui/input'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { dss, type Run } from '@/lib/dss'
@@ -119,7 +119,7 @@ function RunView({ run, aiEnabled }: { run: Run; aiEnabled: boolean }) {
             Run #{run.id}: {winner.label} ranks first
           </CardTitle>
           <CardDescription>
-            {result.ranking_method} ranking, {result.weighting.kind} weights.
+            {result.ranking_method} ranking, {result.weighting.kind === 'tree' ? `${result.weighting.method} weights down a criteria tree` : `${result.weighting.kind} weights`}.
             {second && <> Lead over {second.label}: <Num v={winner.score - second.score} /> score points.</>}{' '}
             {result.sensitivity.stable ? 'The winner holds when any weight moves by 20%.' : 'The winner changes if a weight moves by 20%, see Sensitivity.'}
           </CardDescription>
@@ -176,11 +176,12 @@ function RunView({ run, aiEnabled }: { run: Run; aiEnabled: boolean }) {
 }
 
 function RankChart({ run }: { run: Run }) {
-  const { result, spec } = run
+  const { result } = run
   const hasParts = result.ranking.some((r) => Object.keys(r.contributions).length > 0)
-  const keys = hasParts ? spec.criteria.map((c) => c.id) : ['score']
+  // contributions are keyed by the leaf criteria that score the alternatives; the legend shows their names
+  const keys = hasParts ? result.criteria.map((c) => c.id) : ['score']
   const config: ChartConfig = hasParts
-    ? Object.fromEntries(spec.criteria.map((c, i) => [c.id, { label: c.label, color: `var(--chart-${(i % 5) + 1})` }]))
+    ? Object.fromEntries(result.criteria.map((c, i) => [c.id, { label: c.label, color: `var(--chart-${(i % 5) + 1})` }]))
     : { score: { label: 'Closeness', color: 'var(--chart-1)' } }
   const data = result.ranking.map((r) => ({ label: r.label, score: r.score, ...r.contributions }))
   return (
@@ -190,7 +191,7 @@ function RankChart({ run }: { run: Run }) {
         <YAxis dataKey="label" type="category" tickLine={false} axisLine={false} width={110} />
         <XAxis type="number" tickLine={false} axisLine={false} />
         <ChartTooltip content={<ChartTooltipContent />} />
-        {hasParts && <Legend />}
+        {hasParts && <ChartLegend content={<ChartLegendContent />} />}
         {keys.map((k, i) => (
           <Bar key={k} dataKey={k} stackId="s" fill={`var(--color-${k})`} radius={i === keys.length - 1 ? 4 : 0} />
         ))}

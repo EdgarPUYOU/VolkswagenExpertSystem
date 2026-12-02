@@ -39,7 +39,7 @@ function OwnCriteria({ rows, onChange }: { rows: OwnCriterion[]; onChange: (r: O
               }
             }}
           />
-          <Select aria-label={`Criterion ${i + 1} direction`} className="w-44 shrink-0" value={r.direction} onChange={(e) => set(i, { direction: e.target.value as OwnCriterion['direction'] })}>
+          <Select aria-label={`Criterion ${i + 1} direction`} className="w-60 shrink-0" value={r.direction} onChange={(e) => set(i, { direction: e.target.value as OwnCriterion['direction'] })}>
             <option value="benefit">Benefit (higher is better)</option>
             <option value="cost">Cost (lower is better)</option>
           </Select>

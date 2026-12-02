@@ -74,11 +74,81 @@ export function AhpWorking({ t, what }: { t: AhpTrace; what: string }) {
   )
 }
 
-function WeightingWorking({ t, spec }: { t: WeightingTrace; spec: DssSpec }) {
-  const names = spec.criteria.map((c) => c.label)
+/** Criteria as a tree: the weighting of each group of siblings on its own, then each leaf's weight as the product along its path. */
+function TreeWorking({ t, spec }: { t: Extract<WeightingTrace, { kind: 'tree' }>; spec: DssSpec }) {
+  const label = (id: string) => spec.criteria.find((c) => c.id === id)?.label ?? id
+  const how = { ahp: 'pairwise judgments (AHP)', direct: 'typed-in weights, normalised within the group', rank: 'ranks within the group' }[t.method]
+  return (
+    <div className="space-y-6">
+      <p className="text-muted-foreground text-sm">
+        Every group of sibling criteria is weighted on its own by {how}. A leaf criterion&apos;s overall weight is the product of the local weights along its path from the top.
+      </p>
+      {t.levels.map((l, k) => {
+        const name = l.parent === null ? 'Top-level criteria' : `Sub-criteria of ${label(l.parent)}`
+        return (
+          <section key={l.scope} className="space-y-3 rounded-lg border p-3">
+            <div className="flex flex-wrap items-center gap-2">
+              <h3 className="font-semibold">
+                Level {k + 1}: {name}
+              </h3>
+              {l.ahp ? (
+                <Badge variant={l.ahp.consistent ? 'secondary' : 'destructive'}>
+                  CR <Num v={l.ahp.cr} /> {l.ahp.consistent ? 'consistent' : 'inconsistent'}
+                </Badge>
+              ) : (
+                <Badge variant="outline">{t.method}</Badge>
+              )}
+              {l.ahp && (
+                <span className="text-muted-foreground text-xs">
+                  {l.judged_pairs} of {l.total_pairs} pairs judged
+                </span>
+              )}
+            </div>
+            {l.ahp ? (
+              <AhpWorking t={l.ahp} what={name.toLowerCase()} />
+            ) : (
+              <VectorTable heads={l.labels} rows={[{ label: 'Local weight (within the group)', values: l.local_weights, bold: true }]} />
+            )}
+            {l.ids.length === 1 && <p className="text-xs text-amber-600">Only one sub-criterion here, so it carries the whole weight of its parent.</p>}
+          </section>
+        )
+      })}
+      <Section title="Overall weight of each leaf criterion" hint="overall weight = product of the local weights on the path from the top to the leaf. The leaves add up to 1.">
+        <Table className="text-xs">
+          <TableHeader>
+            <TableRow>
+              <TableHead>Leaf criterion</TableHead>
+              <TableHead>Path</TableHead>
+              <TableHead>Calculation</TableHead>
+              <TableHead className="text-right">Overall weight</TableHead>
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {t.leaves.map((leaf) => (
+              <TableRow key={leaf.id}>
+                <TableCell className="font-medium">{label(leaf.id)}</TableCell>
+                <TableCell>{leaf.path.map(label).join(' > ')}</TableCell>
+                <TableCell className="font-mono">
+                  {leaf.factors.map(f4).join(' x ')} = {f4(leaf.weight)}
+                </TableCell>
+                <TableCell className="text-right font-semibold">
+                  <Num v={leaf.weight} />
+                </TableCell>
+              </TableRow>
+            ))}
+          </TableBody>
+        </Table>
+      </Section>
+    </div>
+  )
+}
+
+function WeightingWorking({ t, spec, names }: { t: WeightingTrace; spec: DssSpec; names: string[] }) {
   switch (t.kind) {
     case 'ahp':
       return <AhpWorking t={t} what="the criteria" />
+    case 'tree':
+      return <TreeWorking t={t} spec={spec} />
     case 'direct':
       return (
         <Section title="Direct weights" hint="Typed-in numbers divided by their total.">
@@ -134,17 +204,16 @@ function WeightingWorking({ t, spec }: { t: WeightingTrace; spec: DssSpec }) {
             />
           </Section>
           <h3 className="text-sm font-semibold">Subjective part</h3>
-          <WeightingWorking t={t.subjective} spec={spec} />
+          <WeightingWorking t={t.subjective} spec={spec} names={names} />
           <h3 className="text-sm font-semibold">Objective part</h3>
-          <WeightingWorking t={t.objective} spec={spec} />
+          <WeightingWorking t={t.objective} spec={spec} names={names} />
         </div>
       )
   }
 }
 
-function RankingWorking({ t, spec, weights }: { t: RankingTrace; spec: DssSpec; weights: number[] }) {
+function RankingWorking({ t, spec, weights, crits }: { t: RankingTrace; spec: DssSpec; weights: number[]; crits: string[] }) {
   const alts = spec.alternatives.map((a) => a.label)
-  const crits = spec.criteria.map((c) => c.label)
   const wRow = { label: 'Weight', values: weights, bold: true }
   switch (t.kind) {
     case 'ahp_synthesis':
@@ -203,6 +272,9 @@ export function Working({ result, spec }: { result: DssResult; spec: DssSpec }) 
   const alts = spec.alternatives.map((a) => a.label)
   const label = (id: string) => spec.alternatives.find((a) => a.id === id)?.label ?? id
   const crit = (id: string) => spec.criteria.find((c) => c.id === id)?.label ?? id
+  // the criteria that score the alternatives; the columns of every weight and ranking table
+  const leafNames = result.criteria.map((c) => c.label)
+  const nested = result.hierarchy.some((n) => n.depth > 0 || !n.is_leaf)
   return (
     <Card>
       <CardHeader>
@@ -221,15 +293,51 @@ export function Working({ result, spec }: { result: DssResult; spec: DssSpec }) 
           </TabsList>
 
           <TabsContent value="weights" className="space-y-3 pt-3">
-            <p className="text-sm">
-              Weighting method: <b>{result.weighting.kind}</b>. Final weights:{' '}
-              {result.criteria.map((c) => (
-                <span key={c.id} className="mr-3 whitespace-nowrap">
-                  {c.label} <Num v={c.weight} />
-                </span>
-              ))}
-            </p>
-            <WeightingWorking t={result.weighting} spec={spec} />
+            {nested ? (
+              <div className="space-y-2">
+                <p className="text-sm">
+                  Weighting method: <b>{result.weighting.kind === 'tree' ? `${result.weighting.method} down a criteria tree` : result.weighting.kind}</b>. Weight among siblings and overall weight of every criterion:
+                </p>
+                <div className="overflow-x-auto">
+                  <Table className="text-xs">
+                    <TableHeader>
+                      <TableRow>
+                        <TableHead>Criterion</TableHead>
+                        <TableHead className="text-right">Among its siblings</TableHead>
+                        <TableHead className="text-right">Overall</TableHead>
+                      </TableRow>
+                    </TableHeader>
+                    <TableBody>
+                      {result.hierarchy.map((n) => (
+                        <TableRow key={n.id}>
+                          <TableCell className={cn(n.is_leaf ? '' : 'font-semibold')} style={{ paddingLeft: 8 + n.depth * 20 }}>
+                            {n.depth > 0 && <span aria-hidden className="text-muted-foreground">{'↳ '}</span>}
+                            {n.label}
+                            {!n.is_leaf && <span className="text-muted-foreground font-normal"> (group)</span>}
+                          </TableCell>
+                          <TableCell className="text-right">
+                            <Num v={n.local_weight} /> <span className="text-muted-foreground">({(n.local_weight * 100).toFixed(1)}%)</span>
+                          </TableCell>
+                          <TableCell className={cn('text-right', n.is_leaf && 'font-semibold')}>
+                            <Num v={n.global_weight} /> <span className="text-muted-foreground">({(n.global_weight * 100).toFixed(1)}%)</span>
+                          </TableCell>
+                        </TableRow>
+                      ))}
+                    </TableBody>
+                  </Table>
+                </div>
+              </div>
+            ) : (
+              <p className="text-sm">
+                Weighting method: <b>{result.weighting.kind}</b>. Final weights:{' '}
+                {result.criteria.map((c) => (
+                  <span key={c.id} className="mr-3 whitespace-nowrap">
+                    {c.label} <Num v={c.weight} />
+                  </span>
+                ))}
+              </p>
+            )}
+            <WeightingWorking t={result.weighting} spec={spec} names={leafNames} />
           </TabsContent>
 
           <TabsContent value="local" className="space-y-6 pt-3">
@@ -253,7 +361,7 @@ export function Working({ result, spec }: { result: DssResult; spec: DssSpec }) 
             <p className="text-sm">
               Ranking method: <b>{result.ranking_method}</b>
             </p>
-            <RankingWorking t={result.ranking_trace} spec={spec} weights={result.criteria.map((c) => c.weight)} />
+            <RankingWorking t={result.ranking_trace} spec={spec} weights={result.criteria.map((c) => c.weight)} crits={result.criteria.map((c) => c.label)} />
           </TabsContent>
 
           <TabsContent value="sensitivity" className="space-y-3 pt-3">
@@ -305,7 +413,7 @@ export function Working({ result, spec }: { result: DssResult; spec: DssSpec }) 
                 <TableHeader>
                   <TableRow>
                     <TableHead>Method</TableHead>
-                    {spec.criteria.map((c) => (
+                    {result.criteria.map((c) => (
                       <TableHead key={c.id} className="text-right">
                         {c.label}
                       </TableHead>
@@ -323,7 +431,7 @@ export function Working({ result, spec }: { result: DssResult; spec: DssSpec }) 
                           </TableCell>
                         ))
                       ) : (
-                        <TableCell colSpan={spec.criteria.length} className="text-muted-foreground">
+                        <TableCell colSpan={result.criteria.length} className="text-muted-foreground">
                           {w.error}
                         </TableCell>
                       )}

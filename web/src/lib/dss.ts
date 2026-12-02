@@ -19,6 +19,8 @@ export interface Criterion {
   unit?: string | null
   metric?: string | null
   values: Record<string, number>
+  /** Id of the group this is a sub-criterion of. A criterion with children is a group and holds no values. */
+  parent?: string | null
 }
 
 export type WeightingSpec =
@@ -47,6 +49,9 @@ export interface Judgment {
 }
 
 export const CRITERIA_SCOPE = 'criteria'
+/** Judgment scope for the children of one group: `sub:<group id>`. */
+export const SUB_PREFIX = 'sub:'
+export const subScope = (groupId: string) => `${SUB_PREFIX}${groupId}`
 
 export interface Scenario {
   id: number
@@ -166,6 +171,35 @@ export interface BlendTrace {
   weights: number[]
 }
 
+/** The weighting of one group of sibling criteria (the top level when parent is null). */
+export interface LevelTrace {
+  parent: string | null
+  scope: string
+  ids: string[]
+  labels: string[]
+  local_weights: number[]
+  ahp: AhpTrace | null
+  judged_pairs: number
+  total_pairs: number
+}
+/** A leaf's global weight: the local weight at each step of its path, multiplied. */
+export interface LeafWeight {
+  id: string
+  path: string[]
+  factors: number[]
+  weight: number
+}
+export interface NodeOut {
+  id: string
+  label: string
+  parent: string | null
+  depth: number
+  is_leaf: boolean
+  direction: Direction
+  local_weight: number
+  global_weight: number
+}
+
 export type WeightingTrace =
   | ({ kind: 'ahp' } & AhpTrace)
   | ({ kind: 'direct' } & DirectTrace)
@@ -173,6 +207,7 @@ export type WeightingTrace =
   | ({ kind: 'entropy' } & EntropyTrace)
   | ({ kind: 'critic' } & CriticTrace)
   | { kind: 'hybrid'; subjective: WeightingTrace; objective: WeightingTrace; blend: BlendTrace }
+  | { kind: 'tree'; method: 'ahp' | 'direct' | 'rank'; levels: LevelTrace[]; leaves: LeafWeight[] }
 
 export interface SynthesisTrace {
   local: number[][]
@@ -232,7 +267,10 @@ export interface SensitivityRow {
 }
 
 export interface DssResult {
+  /** Leaf criteria only (they score the alternatives) with their overall weight. */
   criteria: { id: string; label: string; direction: Direction; weight: number }[]
+  /** Every criterion in tree order, parents before children. */
+  hierarchy: NodeOut[]
   weighting: WeightingTrace
   local: LocalTrace[]
   ranking_method: RankingMethod
@@ -357,4 +395,104 @@ export function valueOf(js: Judgment[], scope: string, i: string, j: string): nu
 
 export function slug(s: string): string {
   return s.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '')
+}
+
+// ---- criteria tree
+
+export const parentOf = (c: Criterion): string | null => c.parent ?? null
+
+export function childrenOf(cs: Criterion[], parent: string | null): Criterion[] {
+  return cs.filter((c) => parentOf(c) === parent)
+}
+export const isGroup = (cs: Criterion[], id: string): boolean => cs.some((c) => c.parent === id)
+export const isTree = (cs: Criterion[]): boolean => cs.some((c) => c.parent)
+
+/** Criteria in tree order (parents before their children, siblings in list order) with their depth. */
+export function treeOrder(cs: Criterion[]): { c: Criterion; depth: number }[] {
+  const out: { c: Criterion; depth: number }[] = []
+  const seen = new Set<string>()
+  const walk = (parent: string | null, depth: number) => {
+    for (const c of childrenOf(cs, parent)) {
+      if (seen.has(c.id)) continue
+      seen.add(c.id)
+      out.push({ c, depth })
+      walk(c.id, depth + 1)
+    }
+  }
+  walk(null, 0)
+  return out
+}
+
+/** Ids below `id` at any depth, not including `id` itself. */
+export function descendantIds(cs: Criterion[], id: string): string[] {
+  const out: string[] = []
+  const walk = (p: string) => {
+    for (const c of childrenOf(cs, p)) {
+      if (out.includes(c.id)) continue
+      out.push(c.id)
+      walk(c.id)
+    }
+  }
+  walk(id)
+  return out
+}
+
+export const leaves = (cs: Criterion[]): Criterion[] => cs.filter((c) => !isGroup(cs, c.id))
+export const isMeasured = (c: Criterion): boolean => Object.keys(c.values).length > 0
+
+/** Sibling sets in tree order: the top level first, then the children of each group. */
+export function siblingSets(cs: Criterion[]): { parent: Criterion | null; items: Criterion[] }[] {
+  const sets: { parent: Criterion | null; items: Criterion[] }[] = [{ parent: null, items: childrenOf(cs, null) }]
+  for (const { c } of treeOrder(cs)) if (isGroup(cs, c.id)) sets.push({ parent: c, items: childrenOf(cs, c.id) })
+  return sets
+}
+
+export type ScopeInfo = { id: string; label: string; depth: number; kind: 'top' | 'group' | 'leaf'; items: { id: string; label: string }[] }
+
+/** Every place judgments can be made: the top level, each group's children, each leaf's alternatives. */
+export function judgmentScopes(spec: DssSpec): ScopeInfo[] {
+  const cs = spec.criteria
+  const alts = spec.alternatives.map((a) => ({ id: a.id, label: a.label }))
+  const out: ScopeInfo[] = [{ id: CRITERIA_SCOPE, label: 'Criteria', depth: 0, kind: 'top', items: childrenOf(cs, null).map((c) => ({ id: c.id, label: c.label })) }]
+  const order = treeOrder(cs)
+  for (const { c, depth } of order) {
+    if (isGroup(cs, c.id)) out.push({ id: subScope(c.id), label: c.label, depth: depth + 1, kind: 'group', items: childrenOf(cs, c.id).map((k) => ({ id: k.id, label: k.label })) })
+  }
+  for (const { c, depth } of order) {
+    if (!isGroup(cs, c.id)) out.push({ id: c.id, label: c.label, depth, kind: 'leaf', items: alts })
+  }
+  return out
+}
+
+/** The trace of the criteria weighting, whether plain AHP, a tree of AHP levels, or the subjective part of a hybrid. */
+export function subjectiveTrace(w: WeightingTrace | undefined): WeightingTrace | undefined {
+  if (!w) return undefined
+  return w.kind === 'hybrid' ? w.subjective : w
+}
+
+/** The AHP working for a judgment scope among criteria (top level or a group), if the engine produced one. */
+export function criteriaTraceFor(w: WeightingTrace | undefined, scope: string): AhpTrace | undefined {
+  const t = subjectiveTrace(w)
+  if (!t) return undefined
+  if (t.kind === 'ahp') return scope === CRITERIA_SCOPE ? t : undefined
+  if (t.kind === 'tree') return t.levels.find((l) => l.scope === scope)?.ahp ?? undefined
+  return undefined
+}
+
+export const usesAhpWeights = (w: WeightingSpec): boolean => w.method === 'ahp' || (w.method === 'hybrid' && w.subjective.method === 'ahp')
+
+/** Pairs that still count as "equal" because nobody judged them, per scope. Measured leaves derive from data, so they are never missing. */
+export function missingPerScope(spec: DssSpec, judgments: Judgment[]): Record<string, number> {
+  const out: Record<string, number> = {}
+  const ahp = usesAhpWeights(spec.weighting)
+  for (const s of judgmentScopes(spec)) {
+    const n = s.items.length
+    const total = (n * (n - 1)) / 2
+    const judged = judgments.filter((j) => j.scope === s.id).length
+    const leaf = s.kind === 'leaf'
+    const crit = leaf ? spec.criteria.find((c) => c.id === s.id) : undefined
+    const counts = leaf ? !!crit && !isMeasured(crit) : ahp
+    out[s.id] = counts ? Math.max(0, total - judged) : 0
+  }
+  return out
 }

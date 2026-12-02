@@ -1,4 +1,4 @@
-import { IconArrowLeft, IconPlus, IconTrash } from '@tabler/icons-react'
+import { IconArrowLeft, IconCornerDownRight, IconPlus, IconTrash } from '@tabler/icons-react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { Link, useParams } from 'react-router'
@@ -9,7 +9,27 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/com
 import { Input } from '@/components/ui/input'
 import { Select } from '@/components/ui/select'
 import { Textarea } from '@/components/ui/textarea'
-import { CRITERIA_SCOPE, dss, slug, type AhpTrace, type Catalogue, type Criterion, type DssResult, type DssSpec, type Scenario } from '@/lib/dss'
+import {
+  CRITERIA_SCOPE,
+  childrenOf,
+  criteriaTraceFor,
+  descendantIds,
+  dss,
+  isGroup,
+  isMeasured,
+  judgmentScopes,
+  missingPerScope,
+  slug,
+  treeOrder,
+  usesAhpWeights,
+  type AhpTrace,
+  type Catalogue,
+  type Criterion,
+  type DssResult,
+  type DssSpec,
+  type Judgment,
+  type Scenario,
+} from '@/lib/dss'
 import { cn } from '@/lib/utils'
 import { MethodStep, syncWeighting } from './Method'
 import { PairwiseEditor } from './Pairwise'
@@ -161,7 +181,7 @@ function Builder({ initial }: { initial: Scenario }) {
       )}
 
       {step === 'Alternatives' && <AlternativesStep spec={spec} update={update} cat={cat.data} />}
-      {step === 'Criteria' && <CriteriaStep spec={spec} update={update} cat={cat.data} />}
+      {step === 'Criteria' && <CriteriaStep spec={spec} update={update} cat={cat.data} judgments={live.judgments} />}
       {step === 'Judgments' && <JudgmentsStep scenario={{ ...live, spec }} preview={preview.data} error={preview.error?.message} aiEnabled={aiEnabled} />}
       {step === 'Method' && <MethodStep spec={spec} onChange={(s) => update(() => s)} />}
       {step === 'Results' && <ResultsStep labels={Object.fromEntries(spec.alternatives.map((a) => [a.id, a.label]))} scenarioId={id} aiEnabled={aiEnabled} beforeRun={flush} dirty={dirty} />}
@@ -262,12 +282,34 @@ function AlternativesStep({ spec, update, cat }: { spec: DssSpec; update: (fn: (
 
 // ---------------------------------------------------------------- criteria
 
-function CriteriaStep({ spec, update, cat }: { spec: DssSpec; update: (fn: (s: DssSpec) => DssSpec) => void; cat?: Catalogue }) {
+/** Make `id` a group: a group holds no values of its own, so any numbers it had are dropped. */
+function asGroup(cs: Criterion[], id: string): Criterion[] {
+  return cs.map((c) => (c.id === id ? { ...c, values: {}, metric: null, unit: null } : c))
+}
+
+function CriteriaStep({ spec, update, cat, judgments }: { spec: DssSpec; update: (fn: (s: DssSpec) => DssSpec) => void; cat?: Catalogue; judgments: Judgment[] }) {
   const [text, setText] = useState('')
+  const [adding, setAdding] = useState<string | null>(null)
   const taken = spec.criteria.map((c) => c.id)
   const patch = (cid: string, p: Partial<Criterion>) => update((s) => ({ ...s, criteria: s.criteria.map((c) => (c.id === cid ? { ...c, ...p } : c)) }))
-  const addJudged = (label: string) =>
-    update((s) => ({ ...s, criteria: [...s.criteria, { id: uniqueId(label, taken), label, direction: 'benefit', values: {} }] }))
+
+  /** Ask before a leaf turns into a group and loses its numbers and its judgments on the alternatives. */
+  const confirmGroup = (id: string): boolean => {
+    const target = spec.criteria.find((c) => c.id === id)
+    if (!target || isGroup(spec.criteria, id)) return true
+    const n = judgments.filter((j) => j.scope === id).length
+    if (!isMeasured(target) && n === 0) return true
+    const lost = [isMeasured(target) ? (target.metric ? `its measured values (${target.metric})` : 'its typed-in numbers') : '', n > 0 ? `${n} judgment${n === 1 ? '' : 's'} on the alternatives` : ''].filter(Boolean).join(' and ')
+    return window.confirm(`"${target.label}" will become a group of sub-criteria. A group is not compared on the alternatives itself, so ${lost} will be removed. Continue?`)
+  }
+
+  const addJudged = (label: string, parent: string | null, direction: Criterion['direction'] = 'benefit') => {
+    if (parent && !confirmGroup(parent)) return
+    update((s) => ({
+      ...s,
+      criteria: [...(parent ? asGroup(s.criteria, parent) : s.criteria), { id: uniqueId(label, s.criteria.map((c) => c.id)), label, direction, values: {}, parent }],
+    }))
+  }
   const addMetric = (key: string) => {
     const m = cat?.metrics.find((x) => x.key === key)
     if (!m || !cat) return
@@ -282,63 +324,111 @@ function CriteriaStep({ spec, update, cat }: { spec: DssSpec; update: (fn: (s: D
           unit: m.unit,
           metric: m.key,
           values: Object.fromEntries(s.alternatives.map((a) => [a.id, cat.items.find((i) => i.id === a.id)?.values[m.key] ?? 0])),
+          parent: null,
         },
       ],
     }))
   }
-  const remove = (cid: string) => update((s) => ({ ...s, criteria: s.criteria.filter((c) => c.id !== cid) }))
+  const remove = (c: Criterion) => {
+    const below = descendantIds(spec.criteria, c.id)
+    if (below.length > 0 && !window.confirm(`Remove "${c.label}" and its ${below.length} sub-criteri${below.length === 1 ? 'on' : 'a'}? Their judgments are removed too.`)) return
+    const gone = new Set([c.id, ...below])
+    update((s) => ({ ...s, criteria: s.criteria.filter((x) => !gone.has(x.id)) }))
+  }
+  const move = (c: Criterion, to: string | null) => {
+    if (to && !confirmGroup(to)) return
+    update((s) => ({ ...s, criteria: (to ? asGroup(s.criteria, to) : s.criteria).map((x) => (x.id === c.id ? { ...x, parent: to } : x)) }))
+  }
   const spareMetrics = cat?.metrics.filter((m) => !spec.criteria.some((c) => c.metric === m.key)) ?? []
+  const rows = treeOrder(spec.criteria)
 
   return (
     <div className="space-y-3">
+      <p className="text-muted-foreground text-sm">
+        Criteria form a tree. Give a criterion sub-criteria to split it into parts, as deep as you need. Only the criteria at the bottom are measured or judged on the alternatives.
+      </p>
       {spec.criteria.length === 0 && <p className="text-destructive text-sm">Add at least one criterion.</p>}
-      {spec.criteria.map((c) => {
-        const measured = Object.keys(c.values).length > 0
+      {rows.map(({ c, depth }) => {
+        const group = isGroup(spec.criteria, c.id)
+        const measured = isMeasured(c)
+        const kids = childrenOf(spec.criteria, c.id).length
+        const blocked = new Set([c.id, ...descendantIds(spec.criteria, c.id)])
         return (
-          <Card key={c.id} size="sm">
-            <CardContent className="space-y-3">
-              <div className="grid gap-2 md:grid-cols-[1fr_9rem_7rem_auto]">
-                <Input aria-label="Criterion name" value={c.label} onChange={(e) => patch(c.id, { label: e.target.value })} />
-                <Select aria-label="Direction" value={c.direction} onChange={(e) => patch(c.id, { direction: e.target.value as Criterion['direction'] })}>
-                  <option value="benefit">Higher is better</option>
-                  <option value="cost">Lower is better</option>
-                </Select>
-                <Input aria-label="Unit" placeholder="unit" value={c.unit ?? ''} onChange={(e) => patch(c.id, { unit: e.target.value })} />
-                <Button variant="ghost" size="icon" aria-label={`Remove ${c.label}`} onClick={() => remove(c.id)}>
-                  <IconTrash />
-                </Button>
-              </div>
-              <div className="flex flex-wrap items-center gap-2 text-sm">
-                <Badge variant={measured ? 'secondary' : 'outline'}>{measured ? (c.metric ? `measured: ${c.metric}` : 'typed-in numbers') : 'judged by pairwise comparison'}</Badge>
-                {!c.metric && (
-                  <Button
-                    size="xs"
-                    variant="outline"
-                    onClick={() => patch(c.id, { values: measured ? {} : Object.fromEntries(spec.alternatives.map((a) => [a.id, 0])) })}
-                  >
-                    {measured ? 'Switch to judged' : 'Switch to typed-in numbers'}
+          <div key={c.id} style={{ marginLeft: depth * 20 }} className={depth > 0 ? 'border-l-2 pl-3' : ''}>
+            <Card size="sm">
+              <CardContent className="space-y-3">
+                <div className="grid gap-2 md:grid-cols-[1fr_9rem_7rem_auto]">
+                  <Input aria-label="Criterion name" value={c.label} onChange={(e) => patch(c.id, { label: e.target.value })} />
+                  <Select aria-label="Direction" value={c.direction} disabled={group} title={group ? 'Set on its sub-criteria' : undefined} onChange={(e) => patch(c.id, { direction: e.target.value as Criterion['direction'] })}>
+                    <option value="benefit">Higher is better</option>
+                    <option value="cost">Lower is better</option>
+                  </Select>
+                  <Input aria-label="Unit" placeholder="unit" disabled={group} value={c.unit ?? ''} onChange={(e) => patch(c.id, { unit: e.target.value })} />
+                  <Button variant="ghost" size="icon" aria-label={`Remove ${c.label}`} onClick={() => remove(c)}>
+                    <IconTrash />
                   </Button>
-                )}
-              </div>
-              {measured && (
-                <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
-                  {spec.alternatives.map((a) => (
-                    <label key={a.id} className="flex items-center gap-2 text-xs">
-                      <span className="min-w-0 flex-1 truncate">{a.label}</span>
-                      <Input
-                        type="number"
-                        step="any"
-                        className="w-28"
-                        aria-label={`${c.label} for ${a.label}`}
-                        value={c.values[a.id] ?? 0}
-                        onChange={(e) => patch(c.id, { values: { ...c.values, [a.id]: Number(e.target.value) } })}
-                      />
-                    </label>
-                  ))}
                 </div>
-              )}
-            </CardContent>
-          </Card>
+                <div className="flex flex-wrap items-center gap-2 text-sm">
+                  {group ? (
+                    <Badge variant="default">
+                      group of {kids} sub-criteri{kids === 1 ? 'on' : 'a'}
+                    </Badge>
+                  ) : (
+                    <Badge variant={measured ? 'secondary' : 'outline'}>{measured ? (c.metric ? `measured: ${c.metric}` : 'typed-in numbers') : 'judged by pairwise comparison'}</Badge>
+                  )}
+                  {group && kids === 1 && <span className="text-xs text-amber-600">only one sub-criterion: it passes the whole weight down, add another or merge</span>}
+                  {!group && !c.metric && (
+                    <Button size="xs" variant="outline" onClick={() => patch(c.id, { values: measured ? {} : Object.fromEntries(spec.alternatives.map((a) => [a.id, 0])) })}>
+                      {measured ? 'Switch to judged' : 'Switch to typed-in numbers'}
+                    </Button>
+                  )}
+                  <Button size="xs" variant="outline" onClick={() => setAdding(adding === c.id ? null : c.id)}>
+                    <IconCornerDownRight /> Add sub-criterion
+                  </Button>
+                  <label className="text-muted-foreground ml-auto flex items-center gap-1 text-xs">
+                    Move under
+                    <Select aria-label={`Move ${c.label} under`} className="w-44" value={c.parent ?? ''} onChange={(e) => move(c, e.target.value || null)}>
+                      <option value="">Top level</option>
+                      {spec.criteria
+                        .filter((x) => !blocked.has(x.id))
+                        .map((x) => (
+                          <option key={x.id} value={x.id}>
+                            {x.label}
+                          </option>
+                        ))}
+                    </Select>
+                  </label>
+                </div>
+                {adding === c.id && (
+                  <SubForm
+                    parentLabel={c.label}
+                    onAdd={(label, direction) => {
+                      addJudged(label, c.id, direction)
+                      setAdding(null)
+                    }}
+                    onCancel={() => setAdding(null)}
+                  />
+                )}
+                {measured && !group && (
+                  <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+                    {spec.alternatives.map((a) => (
+                      <label key={a.id} className="flex items-center gap-2 text-xs">
+                        <span className="min-w-0 flex-1 truncate">{a.label}</span>
+                        <Input
+                          type="number"
+                          step="any"
+                          className="w-28"
+                          aria-label={`${c.label} for ${a.label}`}
+                          value={c.values[a.id] ?? 0}
+                          onChange={(e) => patch(c.id, { values: { ...c.values, [a.id]: Number(e.target.value) } })}
+                        />
+                      </label>
+                    ))}
+                  </div>
+                )}
+              </CardContent>
+            </Card>
+          </div>
         )
       })}
       <Card size="sm">
@@ -348,12 +438,12 @@ function CriteriaStep({ spec, update, cat }: { spec: DssSpec; update: (fn: (s: D
             onSubmit={(e) => {
               e.preventDefault()
               if (text.trim()) {
-                addJudged(text.trim())
+                addJudged(text.trim(), null)
                 setText('')
               }
             }}
           >
-            <Input placeholder="New criterion, judged by pairwise comparison" value={text} onChange={(e) => setText(e.target.value)} />
+            <Input placeholder="New top-level criterion, judged by pairwise comparison" value={text} onChange={(e) => setText(e.target.value)} />
             <Button type="submit" variant="outline">
               <IconPlus /> Add
             </Button>
@@ -376,70 +466,106 @@ function CriteriaStep({ spec, update, cat }: { spec: DssSpec; update: (fn: (s: D
   )
 }
 
+function SubForm({ parentLabel, onAdd, onCancel }: { parentLabel: string; onAdd: (label: string, direction: Criterion['direction']) => void; onCancel: () => void }) {
+  const [label, setLabel] = useState('')
+  const [direction, setDirection] = useState<Criterion['direction']>('benefit')
+  return (
+    <form
+      className="bg-muted/40 flex flex-wrap items-center gap-2 rounded-lg p-2"
+      onSubmit={(e) => {
+        e.preventDefault()
+        if (label.trim()) onAdd(label.trim(), direction)
+      }}
+    >
+      <Input autoFocus aria-label={`New sub-criterion of ${parentLabel}`} className="min-w-48 flex-1" placeholder={`Sub-criterion of ${parentLabel}`} value={label} onChange={(e) => setLabel(e.target.value)} />
+      <Select aria-label="Direction of the new sub-criterion" className="w-40" value={direction} onChange={(e) => setDirection(e.target.value as Criterion['direction'])}>
+        <option value="benefit">Higher is better</option>
+        <option value="cost">Lower is better</option>
+      </Select>
+      <Button type="submit" size="sm">
+        <IconPlus /> Add
+      </Button>
+      <Button type="button" size="sm" variant="ghost" onClick={onCancel}>
+        Cancel
+      </Button>
+    </form>
+  )
+}
+
 // ---------------------------------------------------------------- judgments
 
 function JudgmentsStep({ scenario, preview, error, aiEnabled }: { scenario: Scenario; preview?: DssResult; error?: string; aiEnabled: boolean }) {
   const { spec } = scenario
   const [scope, setScope] = useState(CRITERIA_SCOPE)
-  const current = scope === CRITERIA_SCOPE || spec.criteria.some((c) => c.id === scope) ? scope : CRITERIA_SCOPE
+  const scopes = judgmentScopes(spec)
+  const info = scopes.find((s) => s.id === scope) ?? scopes[0]
+  const current = info.id
 
-  const criteriaTrace = (): AhpTrace | undefined => {
-    const w = preview?.weighting
-    if (!w) return undefined
-    if (w.kind === 'ahp') return w
-    if (w.kind === 'hybrid' && w.subjective.kind === 'ahp') return w.subjective
-    return undefined
+  const traceFor = (s: { id: string; kind: string }): AhpTrace | undefined => (s.kind === 'leaf' ? preview?.local.find((l) => l.criterion === s.id)?.ahp : criteriaTraceFor(preview?.weighting, s.id))
+  const usesAhp = usesAhpWeights(spec.weighting)
+  const missing = missingPerScope(spec, scenario.judgments)
+  const missingTotal = Object.values(missing).reduce((a, b) => a + b, 0)
+  const crit = info.kind === 'leaf' ? spec.criteria.find((c) => c.id === current) : undefined
+  const measured = !!crit && isMeasured(crit)
+  const group = info.kind === 'group' ? spec.criteria.find((c) => `sub:${c.id}` === current) : undefined
+
+  const tab = (s: (typeof scopes)[number]) => {
+    const t = traceFor(s)
+    const n = scenario.judgments.filter((j) => j.scope === s.id).length
+    const miss = missing[s.id] ?? 0
+    const name = s.kind === 'group' ? `Sub: ${s.label}` : s.label
+    return (
+      <Button key={s.id} size="sm" variant={s.id === current ? 'default' : 'outline'} onClick={() => setScope(s.id)} title={miss > 0 ? `${miss} pair${miss === 1 ? '' : 's'} not judged yet` : undefined}>
+        {s.kind === 'group' && s.depth > 1 && <span aria-hidden>{'↳ '.repeat(s.depth - 1)}</span>}
+        {name}
+        <span className="text-xs opacity-70">
+          {n > 0 && ` ${n}`}
+          {t && n > 0 && ` · CR ${t.cr.toFixed(3)}`}
+          {t && n > 0 && !t.consistent && ' !'}
+          {miss > 0 && ` · ${miss} missing`}
+        </span>
+      </Button>
+    )
   }
-  const traceFor = (s: string): AhpTrace | undefined => (s === CRITERIA_SCOPE ? criteriaTrace() : preview?.local.find((l) => l.criterion === s)?.ahp)
-  const usesAhp = spec.weighting.method === 'ahp' || (spec.weighting.method === 'hybrid' && spec.weighting.subjective.method === 'ahp')
-  const crit = spec.criteria.find((c) => c.id === current)
-  const measured = !!crit && Object.keys(crit.values).length > 0
+  const weightScopes = scopes.filter((s) => s.kind !== 'leaf')
+  const leafScopes = scopes.filter((s) => s.kind === 'leaf')
 
-  const scopes = [{ id: CRITERIA_SCOPE, label: 'Criteria' }, ...spec.criteria.map((c) => ({ id: c.id, label: c.label }))]
+  let note: string
+  if (info.kind === 'leaf') {
+    note = measured ? 'Alternatives are compared from the measured data. Override a pair only when the numbers do not tell the whole story.' : `Which alternative is better on "${crit?.label}"?`
+  } else if (!usesAhp) {
+    note = `These judgments are not used: criteria are weighted by "${spec.weighting.method}". Switch to AHP in the Method step to use them.`
+  } else if (info.kind === 'group') {
+    note = info.items.length === 1 ? `"${group?.label}" has only one sub-criterion, so there is nothing to compare: it passes its whole weight down. Add another sub-criterion or merge them.` : `Which parts of "${group?.label}" matter more? Weights are relative within this group.`
+  } else {
+    note = 'Which criteria matter more for this decision?'
+  }
+
   return (
     <Card>
       <CardHeader>
         <CardTitle>Pairwise judgments</CardTitle>
         <CardDescription>
-          Compare two things at a time on the Saaty scale (1 equal, 3 moderate, 5 strong, 7 very strong, 9 extreme). Changes save immediately. The consistency ratio (CR) must stay under 0.10.
+          Compare two things at a time on the Saaty scale (1 equal, 3 moderate, 5 strong, 7 very strong, 9 extreme). Changes save immediately. The consistency ratio (CR) of every comparison must stay under 0.10.
         </CardDescription>
       </CardHeader>
       <CardContent className="space-y-4">
-        <div className="flex flex-wrap gap-1">
-          {scopes.map((s) => {
-            const t = traceFor(s.id)
-            const n = scenario.judgments.filter((j) => j.scope === s.id).length
-            return (
-              <Button key={s.id} size="sm" variant={s.id === current ? 'default' : 'outline'} onClick={() => setScope(s.id)}>
-                {s.label}
-                <span className="text-xs opacity-70">
-                  {n > 0 && ` ${n}`}
-                  {t && n > 0 && ` · CR ${t.cr.toFixed(2)}`}
-                  {t && n > 0 && !t.consistent && ' !'}
-                </span>
-              </Button>
-            )
-          })}
+        <div className="flex flex-wrap items-center gap-2 text-sm">
+          <Badge variant={missingTotal > 0 ? 'outline' : 'secondary'}>{missingTotal > 0 ? `${missingTotal} judgment${missingTotal === 1 ? '' : 's'} still missing in the whole tree` : 'No judgments missing'}</Badge>
+          {missingTotal > 0 && <span className="text-muted-foreground text-xs">Unjudged pairs count as equal until you fill them in.</span>}
+        </div>
+        <div className="space-y-2">
+          <div className="space-y-1">
+            <div className="text-muted-foreground text-xs">Weights between criteria{weightScopes.length > 1 ? ', one comparison per group' : ''}</div>
+            <div className="flex flex-wrap gap-1">{weightScopes.map(tab)}</div>
+          </div>
+          <div className="space-y-1">
+            <div className="text-muted-foreground text-xs">Alternatives under each criterion</div>
+            <div className="flex flex-wrap gap-1">{leafScopes.map(tab)}</div>
+          </div>
         </div>
         {error && <p className="text-destructive text-sm">Cannot evaluate yet: {error}</p>}
-        <PairwiseEditor
-          key={current}
-          scenario={scenario}
-          scope={current}
-          items={current === CRITERIA_SCOPE ? spec.criteria.map((c) => ({ id: c.id, label: c.label })) : spec.alternatives.map((a) => ({ id: a.id, label: a.label }))}
-          trace={traceFor(current)}
-          measured={measured}
-          aiEnabled={aiEnabled}
-          note={
-            current === CRITERIA_SCOPE
-              ? usesAhp
-                ? 'Which criteria matter more for this decision?'
-                : `These judgments are not used: criteria are weighted by "${spec.weighting.method}". Switch to AHP in the Method step to use them.`
-              : measured
-                ? `Alternatives are compared from the measured data. Override a pair only when the numbers do not tell the whole story.`
-                : `Which alternative is better on "${crit?.label}"?`
-          }
-        />
+        <PairwiseEditor key={current} scenario={scenario} scope={current} items={info.items} trace={traceFor(info)} measured={measured} aiEnabled={aiEnabled} note={note} />
       </CardContent>
     </Card>
   )
