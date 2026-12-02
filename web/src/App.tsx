@@ -4,6 +4,7 @@ import {
   IconCar,
   IconChartLine,
   IconCloudStorm,
+  IconListCheck,
   IconFileText,
   IconLayoutDashboard,
   IconLogout,
@@ -37,6 +38,8 @@ import Strategy from '@/pages/Strategy'
 import Suppliers from '@/pages/Suppliers'
 
 const GraphExplain = lazy(() => import('@/pages/GraphExplain'))
+const DssList = lazy(() => import('@/pages/dss/DssList'))
+const DssBuilder = lazy(() => import('@/pages/dss/DssBuilder'))
 
 const nav: { to: string; label: string; icon: Icon }[] = [
   { to: '/', label: 'Dashboard', icon: IconLayoutDashboard },
@@ -44,6 +47,7 @@ const nav: { to: string; label: string; icon: Icon }[] = [
   { to: '/bad-year', label: 'Bad year', icon: IconCloudStorm },
   { to: '/explain', label: 'Explain a margin', icon: IconTimeline },
   { to: '/graph', label: 'Explain graph', icon: IconTopologyStar3 },
+  { to: '/dss', label: 'DSS builder', icon: IconListCheck },
   { to: '/contracts', label: 'Contracts', icon: IconFileText },
   { to: '/suppliers', label: 'Suppliers', icon: IconBuildingFactory2 },
   { to: '/markets', label: 'Commodities and FX', icon: IconChartLine },
@@ -166,6 +170,8 @@ export default function App() {
           <Route path="/contracts" element={<Contracts />} />
           <Route path="/admin" element={<Admin />} />
           <Route path="/graph" element={<GraphExplain />} />
+          <Route path="/dss" element={<DssList />} />
+          <Route path="/dss/:id" element={<DssBuilder />} />
         </Routes>
         </Suspense>
       </main>

@@ -32,7 +32,7 @@ update it, or the model will claim things that are not there:
 
 - models, suppliers, indices, markets, competitors: seed data and the ontology
   (`ontology/`, `app/src/seed.rs`). Current names come from the `list_entities` tool.
-- a new tool or a removed tool: update its description in `chat::tools()` and the coverage
+- a new tool or a removed tool (the latest is `rank_options`, which ranks suppliers, models or sites; it shares its measures with the DSS builder in `app/src/services/dss/resources.rs`): update its description in `chat::tools()` and the coverage
   sentence in the prompt.
 - out-of-scope list: extend it when users keep asking for something the tools cannot answer.
 

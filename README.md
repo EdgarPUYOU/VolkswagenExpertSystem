@@ -32,7 +32,7 @@ Needs Rust (stable) and Node 24. Docker is only needed for `make prod-docker` an
 | `web/` | React + TypeScript + Vite + shadcn/ui front end. Built into the Rust binary. |
 | `tools/` | `gen_supply_abox.py` regenerates `ontology/VW_Supply_Abox.ttl`. |
 | `infra/` | `Caddyfile` for production (HTTPS; login is done by the app). |
-| `docs/` | `plan.md` (design and decisions) and `progress.md` (status and findings). |
+| `docs/` | `plan.md` (design and decisions), `progress.md` (status and findings) and `dss.md` (decision support builder). |
 | `Dockerfile`, `docker-compose*.yml` | Multi-stage image; dev compose (GraphDB) and prod compose (Caddy and app). |
 | `data/` | SQLite file at run time (git-ignored). |
 
@@ -60,6 +60,10 @@ No OWL or SWRL reasoner runs. The `*_rules.ttl` files keep the original SWRL rul
 ## What it answers
 
 Nineteen questions, each a service in `app/src/services/`, a page or tab in the UI, a chat tool, and a Rust test: commodity and FX shocks by brand and model, currency exposure, commodity sensitivity, volume-discount savings, supplier dependency, single-sourced parts, expiring contracts, lead-time shocks, subsidy removal, CO2 fleet targets, competitor price cuts, production-site dependency, powertrain mix, high-intent leads on margin-pressured models, campaigns against capacity, lease versus loan, the combined "bad year", and the margin trace that explains why a model's margin moved. See `docs/plan.md` section 5 for the list.
+
+## Decision support
+
+The **DSS builder** page helps a stakeholder choose between suppliers, models or production sites. They pick alternatives and measures (or add their own), set criterion weights by AHP pairwise judgments, direct weights, rank-based, entropy, CRITIC or a blend, and rank by AHP synthesis, TOPSIS or weighted sum. Every step of the calculation is shown. Judgments can be edited and are saved, every run is kept, and AI can suggest measures, judgments and a plain-language summary. See `docs/dss.md`.
 
 ## Configuration
 

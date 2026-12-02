@@ -10,13 +10,14 @@ use crate::{
         market::{self, MarketData},
         portfolio, questions,
         sales::{self, SalesData},
+        dss,
     },
     web,
 };
 use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
-    routing::{get, post},
+    routing::{get, post, put},
     Json, Router,
 };
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
@@ -114,6 +115,20 @@ pub fn router(state: AppState) -> Router {
         .route("/api/strategy/sites", get(sites))
         .route("/api/strategy/mix", get(mix))
         .route("/api/strategy/markets", get(strategy_markets))
+        .route("/api/dss/resources", get(dss_kinds))
+        .route("/api/dss/resources/{kind}", get(dss_catalogue))
+        .route("/api/dss/preview", post(dss_preview))
+        .route("/api/dss/scenarios", get(dss_list).post(dss_create))
+        .route("/api/dss/scenarios/{id}", get(dss_get).patch(dss_update).delete(dss_delete))
+        .route("/api/dss/scenarios/{id}/judgments", put(dss_put_judgments).delete(dss_delete_judgment))
+        .route("/api/dss/scenarios/{id}/run", post(dss_run))
+        .route("/api/dss/scenarios/{id}/runs", get(dss_runs))
+        .route("/api/dss/ai/status", get(dss_ai_status))
+        .route("/api/dss/ai/suggest", post(dss_ai_suggest))
+        .route("/api/dss/ai/judge", post(dss_ai_judge))
+        .route("/api/dss/ai/explain", post(dss_ai_explain))
+        .route("/api/dss/runs/{id}", get(dss_get_run))
+        .route("/api/dss/runs/{id}/final", post(dss_mark_final))
         .layer(axum::middleware::from_fn_with_state(state.clone(), crate::auth::require));
     // the web bundle stays public: it holds only the login page and code, no data
     open.merge(guarded).fallback(web::handler).with_state(state)
@@ -567,4 +582,194 @@ struct EntityParams {
 async fn graph_entities(State(s): State<AppState>, Query(p): Query<EntityParams>) -> ApiResult {
     let index = graph::GraphIndex::build(&s.kg).map_err(fail)?;
     Ok(Json(json!(index.entities(p.q.as_deref().unwrap_or(""), p.limit.unwrap_or(20)))))
+}
+
+// ---------------------------------------------------------------- decision support builder
+
+fn not_found(what: &str, id: i64) -> (StatusCode, String) {
+    (StatusCode::NOT_FOUND, format!("no {what} {id}"))
+}
+
+fn db(s: &AppState) -> Result<std::sync::MutexGuard<'_, rusqlite::Connection>, (StatusCode, String)> {
+    s.db.lock().map_err(internal)
+}
+
+async fn dss_kinds() -> ApiResult {
+    Ok(Json(json!(dss::resources::kinds())))
+}
+
+async fn dss_catalogue(State(s): State<AppState>, Path(kind): Path<String>) -> ApiResult {
+    let (snap, md) = market_data(&s).map_err(fail)?;
+    Ok(Json(json!(dss::service::catalogue(&kind, &snap, &md).map_err(fail)?)))
+}
+
+#[derive(Deserialize)]
+struct PreviewRequest {
+    spec: dss::DssSpec,
+    #[serde(default)]
+    judgments: Vec<dss::Judgment>,
+}
+
+async fn dss_preview(Json(req): Json<PreviewRequest>) -> ApiResult {
+    Ok(Json(json!(dss::service::preview(&req.spec, &req.judgments).map_err(fail)?)))
+}
+
+async fn dss_list(State(s): State<AppState>) -> ApiResult {
+    let conn = db(&s)?;
+    Ok(Json(json!(dss::store::list(&conn).map_err(fail)?)))
+}
+
+async fn dss_create(State(s): State<AppState>, Json(req): Json<dss::service::CreateRequest>) -> ApiResult {
+    let (snap, md) = market_data(&s).map_err(fail)?;
+    let conn = db(&s)?;
+    let id = dss::service::create(&conn, &snap, &md, req).map_err(fail)?;
+    let sc = dss::store::get(&conn, id).map_err(fail)?.ok_or_else(|| not_found("scenario", id))?;
+    Ok(Json(json!(sc)))
+}
+
+async fn dss_get(State(s): State<AppState>, Path(id): Path<i64>) -> ApiResult {
+    let conn = db(&s)?;
+    let sc = dss::store::get(&conn, id).map_err(fail)?.ok_or_else(|| not_found("scenario", id))?;
+    Ok(Json(json!(sc)))
+}
+
+async fn dss_update(State(s): State<AppState>, Path(id): Path<i64>, Json(patch): Json<dss::store::ScenarioPatch>) -> ApiResult {
+    let conn = db(&s)?;
+    if !dss::store::update(&conn, id, &patch).map_err(fail)? {
+        return Err(not_found("scenario", id));
+    }
+    let sc = dss::store::get(&conn, id).map_err(fail)?.ok_or_else(|| not_found("scenario", id))?;
+    Ok(Json(json!(sc)))
+}
+
+async fn dss_delete(State(s): State<AppState>, Path(id): Path<i64>) -> ApiResult {
+    let conn = db(&s)?;
+    if !dss::store::delete(&conn, id).map_err(fail)? {
+        return Err(not_found("scenario", id));
+    }
+    Ok(Json(json!({ "deleted": id })))
+}
+
+#[derive(Deserialize)]
+struct JudgmentsBody {
+    judgments: Vec<dss::Judgment>,
+}
+
+async fn dss_put_judgments(State(s): State<AppState>, Path(id): Path<i64>, Json(body): Json<JudgmentsBody>) -> ApiResult {
+    let conn = db(&s)?;
+    if dss::store::get(&conn, id).map_err(fail)?.is_none() {
+        return Err(not_found("scenario", id));
+    }
+    dss::store::put_judgments(&conn, id, &body.judgments).map_err(fail)?;
+    let sc = dss::store::get(&conn, id).map_err(fail)?.ok_or_else(|| not_found("scenario", id))?;
+    Ok(Json(json!(sc.judgments)))
+}
+
+#[derive(Deserialize)]
+struct JudgmentKey {
+    scope: String,
+    i: String,
+    j: String,
+}
+
+async fn dss_delete_judgment(State(s): State<AppState>, Path(id): Path<i64>, Query(k): Query<JudgmentKey>) -> ApiResult {
+    let conn = db(&s)?;
+    let gone = dss::store::delete_judgment(&conn, id, &k.scope, &k.i, &k.j).map_err(fail)?;
+    Ok(Json(json!({ "deleted": gone })))
+}
+
+#[derive(Deserialize, Default)]
+struct RunBody {
+    label: Option<String>,
+}
+
+async fn dss_run(State(s): State<AppState>, Path(id): Path<i64>, body: Option<Json<RunBody>>) -> ApiResult {
+    let conn = db(&s)?;
+    if dss::store::get(&conn, id).map_err(fail)?.is_none() {
+        return Err(not_found("scenario", id));
+    }
+    let label = body.and_then(|Json(b)| b.label);
+    Ok(Json(json!(dss::store::run(&conn, id, label.as_deref()).map_err(fail)?)))
+}
+
+async fn dss_runs(State(s): State<AppState>, Path(id): Path<i64>) -> ApiResult {
+    let conn = db(&s)?;
+    Ok(Json(json!(dss::store::runs(&conn, id).map_err(fail)?)))
+}
+
+async fn dss_get_run(State(s): State<AppState>, Path(id): Path<i64>) -> ApiResult {
+    let conn = db(&s)?;
+    let r = dss::store::get_run(&conn, id).map_err(fail)?.ok_or_else(|| not_found("run", id))?;
+    Ok(Json(json!(r)))
+}
+
+#[derive(Deserialize)]
+struct FinalBody {
+    #[serde(default = "yes")]
+    is_final: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+async fn dss_mark_final(State(s): State<AppState>, Path(id): Path<i64>, body: Option<Json<FinalBody>>) -> ApiResult {
+    let conn = db(&s)?;
+    let is_final = body.map_or(true, |Json(b)| b.is_final);
+    if !dss::store::mark_final(&conn, id, is_final).map_err(fail)? {
+        return Err(not_found("run", id));
+    }
+    Ok(Json(json!({ "id": id, "is_final": is_final })))
+}
+
+// AI assist: proposals only. Each call falls back to a data-driven answer when no model is set up.
+
+async fn dss_ai_status(State(s): State<AppState>) -> Json<Value> {
+    Json(json!({ "enabled": s.backend.is_some(), "model": s.llm.model }))
+}
+
+#[derive(Deserialize)]
+struct SuggestBody {
+    goal: String,
+    resource_kind: String,
+}
+
+async fn dss_ai_suggest(State(s): State<AppState>, Json(b): Json<SuggestBody>) -> ApiResult {
+    let cat = {
+        let (snap, md) = market_data(&s).map_err(fail)?;
+        dss::resources::catalogue(&b.resource_kind, &snap, &md).map_err(fail)?
+    };
+    let out = dss::ai::suggest(s.backend.as_deref(), &s.llm.model, &b.goal, &cat).await.map_err(fail)?;
+    Ok(Json(json!(out)))
+}
+
+#[derive(Deserialize)]
+struct JudgeBody {
+    scenario_id: i64,
+    scope: String,
+}
+
+async fn dss_ai_judge(State(s): State<AppState>, Json(b): Json<JudgeBody>) -> ApiResult {
+    let sc = {
+        let conn = db(&s)?;
+        dss::store::get(&conn, b.scenario_id).map_err(fail)?.ok_or_else(|| not_found("scenario", b.scenario_id))?
+    };
+    let out = dss::ai::judge(s.backend.as_deref(), &s.llm.model, &sc.goal, &sc.spec, &b.scope).await.map_err(fail)?;
+    Ok(Json(json!(out)))
+}
+
+#[derive(Deserialize)]
+struct ExplainBody {
+    run_id: i64,
+}
+
+async fn dss_ai_explain(State(s): State<AppState>, Json(b): Json<ExplainBody>) -> ApiResult {
+    let (run, goal) = {
+        let conn = db(&s)?;
+        let run = dss::store::get_run(&conn, b.run_id).map_err(fail)?.ok_or_else(|| not_found("run", b.run_id))?;
+        let goal = dss::store::get(&conn, run.scenario_id).map_err(fail)?.map(|sc| sc.goal).unwrap_or_default();
+        (run, goal)
+    };
+    let out = dss::ai::explain(s.backend.as_deref(), &s.llm.model, &goal, &run.spec, &run.result).await.map_err(fail)?;
+    Ok(Json(json!(out)))
 }

@@ -7,6 +7,7 @@
 //! nothing else changes. Tools never accept SPARQL or SQL.
 
 use super::combined::{self, CombinedRequest};
+use super::dss;
 use crate::kg::Kg;
 use super::finance::*;
 use super::graph::{self, ExplainRequest, PairReq};
@@ -122,6 +123,15 @@ fn p2(v: f64) -> String {
 
 fn signed(v: f64, digits: usize) -> String {
     format!("{}{:.*}", if v > 0.0 { "+" } else { "" }, digits, v)
+}
+
+/// A measured value for a table cell: grouped thousands when large, up to two decimals otherwise.
+fn plain(v: f64) -> String {
+    if v.abs() >= 1000.0 {
+        return format!("{}{}", if v < 0.0 { "-" } else { "" }, int(v));
+    }
+    let s = format!("{v:.2}");
+    s.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
 fn int(v: f64) -> String {
@@ -349,6 +359,30 @@ pub fn tools() -> Vec<Tool> {
             }),
         },
         Tool {
+            name: "rank_options",
+            description: "Rank suppliers, models or production sites on measures the user cares about (TOPSIS with the weights given). Measures for suppliers: annual_spend, lead_time_days, revenue_at_risk, single_sourced_components, alternative_suppliers. For models: price, planned_units, revenue, material_cost_per_unit, contribution_margin_pct, profit. For sites: revenue, brands, groups. Use for 'which supplier is best if cost matters most and lead time a bit', 'rank the models by margin and volume'. Weights are relative (3 and 1 mean 75% and 25%); with no criteria every measure counts equally. For a full explainable decision with pairwise judgments, point the user to the DSS builder page.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "kind": { "type": "string", "enum": ["suppliers", "models", "sites"] },
+                    "criteria": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "metric": { "type": "string", "description": "A measure key listed in the tool description." },
+                                "weight": { "type": "number", "description": "Relative importance, default 1." },
+                                "direction": { "type": "string", "enum": ["benefit", "cost"], "description": "Override whether higher or lower is better." }
+                            },
+                            "required": ["metric"]
+                        }
+                    },
+                    "limit": { "type": "integer", "description": "Rows to show. Default 8." }
+                },
+                "required": ["kind"]
+            }),
+        },
+        Tool {
             name: "list_entities",
             description: "List the names the other tools accept: models, suppliers, commodity indices or currencies.",
             input_schema: json!({
@@ -433,6 +467,20 @@ struct ExplainArgs {
 #[derive(Deserialize)]
 struct ListArgs {
     kind: String,
+}
+#[derive(Deserialize)]
+struct RankCriterion {
+    metric: String,
+    weight: Option<f64>,
+    /// "benefit" (higher is better) or "cost" (lower is better); defaults to the measure's usual direction.
+    direction: Option<String>,
+}
+#[derive(Deserialize)]
+struct RankArgs {
+    kind: String,
+    #[serde(default)]
+    criteria: Vec<RankCriterion>,
+    limit: Option<usize>,
 }
 
 fn link(label: &str, to: &str) -> Block {
@@ -1103,6 +1151,58 @@ fn call_tool_inner(snap: &Snapshot, md: &MarketData, sd: &SalesData, name: &str,
             let blocks = vec![Block::Table { title: title.into(), columns: columns.into_iter().map(String::from).collect(), rows: rows.clone() }];
             Ok(ToolOutput { summary, blocks, data: json!(rows) })
         }
+        "rank_options" => {
+            let a: RankArgs = parse(args)?;
+            let cat = dss::resources::catalogue(&a.kind, snap, md)?;
+            let keys: Vec<String> = if a.criteria.is_empty() { cat.metrics.iter().map(|m| m.key.clone()).collect() } else { a.criteria.iter().map(|c| c.metric.clone()).collect() };
+            let ids: Vec<String> = cat.items.iter().map(|i| i.id.clone()).collect();
+            let mut spec = dss::resources::build_spec(&cat, &ids, &keys)?;
+            let mut weights = std::collections::BTreeMap::new();
+            for (i, key) in keys.iter().enumerate() {
+                let given = a.criteria.get(i);
+                let w = given.and_then(|c| c.weight).unwrap_or(1.0);
+                if !w.is_finite() || w < 0.0 {
+                    return bad(format!("the weight of '{key}' must be zero or more"));
+                }
+                match given.and_then(|c| c.direction.as_deref()) {
+                    None => {}
+                    Some("benefit") => spec.criteria[i].direction = dss::Direction::Benefit,
+                    Some("cost") => spec.criteria[i].direction = dss::Direction::Cost,
+                    Some(other) => return bad(format!("direction must be 'benefit' or 'cost', got '{other}'")),
+                }
+                weights.insert(key.clone(), w);
+            }
+            spec.weighting = dss::WeightingSpec::Direct { weights };
+            spec.ranking = dss::rank::RankingMethod::Topsis;
+            let r = dss::engine::evaluate(&spec, &[])?;
+            let weight_text: Vec<String> = r.criteria.iter().map(|c| format!("{} {:.0}%", c.label, c.weight * 100.0)).collect();
+            let first = &r.ranking[0];
+            let summary = format!(
+                "{} ranks first of {} {} (TOPSIS, weights: {}).{}",
+                first.label,
+                r.ranking.len(),
+                a.kind,
+                weight_text.join(", "),
+                r.ranking.get(1).map_or(String::new(), |s| format!(" Runner-up: {}.", s.label)),
+            );
+            let mut columns = vec!["Rank".to_string(), "Option".to_string(), "Closeness".to_string()];
+            columns.extend(spec.criteria.iter().map(|c| format!("{} ({})", c.label, if c.direction == dss::Direction::Cost { "lower is better" } else { "higher is better" })));
+            let rows: Vec<Vec<String>> = r
+                .ranking
+                .iter()
+                .take(a.limit.unwrap_or(8).clamp(1, r.ranking.len()))
+                .map(|row| {
+                    let mut cells = vec![row.rank.to_string(), row.label.clone(), format!("{:.3}", row.score)];
+                    cells.extend(spec.criteria.iter().map(|c| plain(c.values[&row.id])));
+                    cells
+                })
+                .collect();
+            let blocks = vec![
+                Block::Table { title: format!("{} ranked on the chosen measures", cat.kind), columns, rows },
+                link("Build this as a decision (AHP judgments, full working)", "/dss"),
+            ];
+            Ok(ToolOutput { summary, blocks, data: to_value(&r)? })
+        }
         other => bad(format!("unknown tool '{other}'")),
     }
 }
@@ -1522,6 +1622,7 @@ mod tests {
             ("financing_comparison", json!({ "model": "Taycan" })),
             ("combined_scenario", json!({ "shocks": [{ "kind": "commodity", "target": "NaturalRubber", "percent": 15 }], "subsidy_markets": ["Germany"] })),
             ("explain_path", json!({ "from": "NaturalRubber", "to": "Golf" })),
+            ("rank_options", json!({ "kind": "suppliers", "criteria": [{ "metric": "annual_spend", "weight": 3 }, { "metric": "lead_time_days", "weight": 1 }] })),
             ("list_entities", json!({ "kind": "models" })),
             ("list_entities", json!({ "kind": "markets" })),
             ("list_entities", json!({ "kind": "competitors" })),
@@ -1536,6 +1637,35 @@ mod tests {
     }
 
     #[test]
+    fn rank_options_ranks_by_weighted_measures_and_reports_the_weights() {
+        let w = snap();
+        let run = |args: Value| call_tool(&w.3, &w.0, &w.1, &w.2, "rank_options", &args, TODAY).unwrap();
+        let out = run(json!({ "kind": "suppliers", "criteria": [{ "metric": "annual_spend", "weight": 3 }, { "metric": "lead_time_days", "weight": 1 }] }));
+        let ranking = out.data["ranking"].as_array().unwrap();
+        assert!(ranking.len() >= 2);
+        assert_eq!(ranking[0]["rank"], 1);
+        let weights: Vec<f64> = out.data["criteria"].as_array().unwrap().iter().map(|c| c["weight"].as_f64().unwrap()).collect();
+        assert!((weights[0] - 0.75).abs() < 1e-9 && (weights[1] - 0.25).abs() < 1e-9, "{weights:?}");
+        assert!(out.summary.contains(ranking[0]["label"].as_str().unwrap()), "{}", out.summary);
+        assert!(out.summary.contains("75%"), "{}", out.summary);
+        assert!(out.blocks.iter().any(|b| matches!(b, Block::Table { .. })));
+        assert!(out.blocks.iter().any(|b| matches!(b, Block::Link { to, .. } if to == "/dss")));
+
+        // no criteria: every measure counts equally
+        let all = run(json!({ "kind": "models" }));
+        let ws: Vec<f64> = all.data["criteria"].as_array().unwrap().iter().map(|c| c["weight"].as_f64().unwrap()).collect();
+        assert!(ws.len() > 2 && ws.iter().all(|x| (x - ws[0]).abs() < 1e-9));
+
+        // a direction override flips what counts as good
+        let cheap = run(json!({ "kind": "models", "criteria": [{ "metric": "price", "direction": "cost" }] }));
+        let dear = run(json!({ "kind": "models", "criteria": [{ "metric": "price", "direction": "benefit" }] }));
+        assert_ne!(cheap.data["ranking"][0]["id"], dear.data["ranking"][0]["id"]);
+
+        let sites = run(json!({ "kind": "sites", "criteria": [{ "metric": "revenue" }] }));
+        assert!(sites.data["ranking"].as_array().unwrap().len() >= 2);
+    }
+
+    #[test]
     fn bad_tool_input_is_a_bad_request() {
         let snap = snap();
         for (name, args) in [
@@ -1546,6 +1676,10 @@ mod tests {
             ("lead_time_impact", json!({ "supplier": "Nobody" })),
             ("margin_trace", json!({ "model": "Nope" })),
             ("list_entities", json!({ "kind": "planets" })),
+            ("rank_options", json!({ "kind": "planets" })),
+            ("rank_options", json!({ "kind": "suppliers", "criteria": [{ "metric": "nope" }] })),
+            ("rank_options", json!({ "kind": "suppliers", "criteria": [{ "metric": "annual_spend", "weight": -1 }] })),
+            ("rank_options", json!({ "kind": "suppliers", "criteria": [{ "metric": "annual_spend", "direction": "sideways" }] })),
             ("expiring_contracts", json!({ "months": "soon" })),
             ("subsidy_removal", json!({ "market": "Atlantis" })),
             ("co2_fleet", json!({ "tighten_percent": 150 })),
