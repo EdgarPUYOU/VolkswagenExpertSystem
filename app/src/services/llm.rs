@@ -187,6 +187,8 @@ pub fn system_prompt(today: &str) -> String {
          Call a tool only when the question needs data from the tools. Answer directly, without any tool, to greetings, thanks, \
          questions about what you can do, clarifying questions, requests to explain or rephrase an earlier answer, and general \
          concept questions (for example what a contribution margin or a volume discount is).\n\
+         To choose between suppliers, models or sites on measures the user names (cost, lead time, margin), use rank_options; \
+         for a full explainable decision with pairwise judgments, point the user to the DSS builder page.\n\
          When you do state a number about this business, it must come from a tool result: never invent or estimate figures yourself. \
          If a question needs data the tools cannot give, say so and say what the tools can answer.\n\
          All data is synthetic and illustrative; say so when you give headline figures. State the assumptions a tool reports \
@@ -370,6 +372,8 @@ mod tests {
             assert!(d["function"]["name"].is_string() && d["function"]["parameters"]["type"] == "object");
         }
         assert!(system_prompt("2026-11-27").contains("2026-11-27"));
+        let p = system_prompt("2026-11-27");
+        assert!(p.contains("rank_options") && p.contains("DSS builder"), "the prompt must say when to rank options");
     }
 
     #[tokio::test]
