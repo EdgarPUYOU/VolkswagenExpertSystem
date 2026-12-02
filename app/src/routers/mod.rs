@@ -325,7 +325,7 @@ async fn dashboard(State(s): State<AppState>) -> ApiResult {
 async fn chat(State(s): State<AppState>, Json(req): Json<ChatRequest>) -> ApiResult {
     let (snap, md, sd) = sales_ctx(&s).map_err(fail)?;
     if let Some(backend) = &s.backend {
-        let cx = llm::Ctx { kg: &s.kg, snap: &snap, md: &md, sd: &sd };
+        let cx = llm::Ctx { kg: &s.kg, snap: &snap, md: &md, sd: &sd, db: Some(&s.db) };
         match llm::answer(backend, &s.llm, &cx, &req.message, &req.history, &today()).await {
             Ok(reply) => return Ok(Json(json!(reply))),
             Err(e) => tracing::warn!(error = %format!("{e:#}"), "model call failed, using the rule planner"),
@@ -360,7 +360,7 @@ async fn run_chat_stream(s: &AppState, req: &ChatRequest, tx: &tokio::sync::mpsc
     let today = today();
     let mut note = None;
     if let Some(backend) = &s.backend {
-        let cx = llm::Ctx { kg: &s.kg, snap: &snap, md: &md, sd: &sd };
+        let cx = llm::Ctx { kg: &s.kg, snap: &snap, md: &md, sd: &sd, db: Some(&s.db) };
         let mut emit = |ev: llm::Event| {
             let v = match ev {
                 llm::Event::Text(delta) => json!({ "type": "text", "delta": delta }),
@@ -406,7 +406,8 @@ async fn chat_tools() -> Json<Value> {
 
 async fn chat_tool(State(s): State<AppState>, Path(name): Path<String>, Json(args): Json<Value>) -> ApiResult {
     let (snap, md, sd) = sales_ctx(&s).map_err(fail)?;
-    Ok(Json(json!(chat::call_tool(&s.kg, &snap, &md, &sd, &name, &args, &today()).map_err(fail)?)))
+    let conn = s.db.lock().map_err(internal)?;
+    Ok(Json(json!(chat::call_tool_with(Some(&conn), &s.kg, &snap, &md, &sd, &name, &args, &today()).map_err(fail)?)))
 }
 
 #[derive(Deserialize)]

@@ -64,3 +64,24 @@ summary. Judging a judged criterion or the criteria needs the model and says so.
 ## Chat
 
 The `rank_options` tool ranks suppliers, models or sites by TOPSIS on measures and weights named in the question, and links to this page for the full decision.
+
+### Building a decision in chat
+
+Six more tools (`app/src/services/chat/dss_tools.rs`) let a stakeholder set up, judge and run a decision by talking. The flow keeps the
+chat streaming: every step is a normal turn, there is no blocking dialog.
+
+| Step | Tool | Saves? |
+|---|---|---|
+| 1. Draft | `propose_decision` (name, goal, kind, items, metrics, own criteria) | No. Shows options, criteria and an equal-weights preview |
+| 2. Create | `create_decision` with `confirmed: true` | Yes, only after the user says yes in a later message |
+| 3. Judge | `list_decisions` (what is open), `set_judgments` (one group at a time) | Records exactly what the user said |
+| 4. Run | `run_decision` | Keeps a run, never final; says which groups were unjudged (counted as equal) |
+| 5. Finalise | `mark_final_run` with `confirmed: true` | Yes, a separate step; replaces the earlier final run |
+
+After each `set_judgments` the reply gives the pairs judged, the CR of the group and, when CR is above 0.10, the worst pair with the value the
+other answers imply, then names the pairs still open. Scopes and items can be given by name ("criteria", "Support quality", "Lead time").
+
+Safeguards: `create_decision` and `mark_final_run` refuse without `confirmed: true`, and the chat layer also refuses them in the same turn as
+`propose_decision`, so the user always gets a message in between. The system prompt tells the model to record only what the user said.
+The tools get the database through `chat::call_tool_with`; `call_tool` without one returns a clear error for the database tools.
+Not in chat: the AI judge (`/api/dss/ai/judge`). The model proposes values from the user's words, and the AI buttons stay on the builder page.
