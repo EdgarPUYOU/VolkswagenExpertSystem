@@ -50,6 +50,8 @@ export function ChatPane({
   const abortRef = useRef<AbortController | null>(null)
   // the running summary of this conversation: what the last answer came back with
   const summaryRef = useRef('')
+  // saving the last answer; it waits for the summary, which arrives after the answer is already on screen
+  const settleRef = useRef<Promise<void>>(Promise.resolve())
   const contextRef = useRef(context)
   useEffect(() => {
     contextRef.current = context
@@ -130,6 +132,7 @@ export function ChatPane({
   async function send(text: string, retryAt?: number) {
     const message = text.trim()
     if (!message || busy || loading) return
+    await settleRef.current
     const retrying = retryAt !== undefined
     if (!retrying) setInput('')
     const userMsg: StoredMessage = { role: 'user', text: message }
@@ -155,7 +158,9 @@ export function ChatPane({
     if (id && !retrying) await persist(id, userMsg)
     void qc.invalidateQueries({ queryKey: ['conversations'] })
 
-    const acc: { text: string; blocks: ChatBlock[]; final: StoredMessage | null; paned: boolean } = { text: '', blocks: [], final: null, paned: false }
+    const acc: { text: string; blocks: ChatBlock[]; final: StoredMessage | null; paned: boolean; summary?: string } = { text: '', blocks: [], final: null, paned: false }
+    let release!: () => void
+    const released = new Promise<void>((r) => (release = r))
     const onEvent = (ev: ChatStreamEvent) => {
       if (ctrl.signal.aborted) return
       switch (ev.type) {
@@ -184,28 +189,45 @@ export function ChatPane({
           acc.final = { role: 'assistant', text: ev.reply.text, blocks: ev.reply.blocks, tool_calls: ev.reply.tool_calls, summary: ev.reply.summary ?? null, degraded: ev.reply.degraded }
           // the rule planner (and a model failure that falls back to it) sends its blocks only here, not as events
           if (!acc.paned) for (const b of ev.reply.blocks) if (b.type === 'pane') onPane?.(b)
+          release()
+          break
+        case 'summary':
+          acc.summary = ev.summary
           break
         case 'error':
           acc.final = { role: 'assistant', text: ev.message, error: true }
+          release()
           break
       }
     }
     let reply: StoredMessage | null = null
+    let failure: unknown = null
     const run = () => streamChat(message, history, onEvent, ctrl.signal, { context: contextRef.current, conversationId: id, summary: summaryRef.current || undefined })
     const nothingYet = () => !acc.final && !acc.text && acc.blocks.length === 0
-    try {
+    // the stream goes on after `done` (the summary follows); the chat only waits for the answer itself
+    const streaming = (async () => {
       try {
-        await run()
-        if (nothingYet()) throw new Error('The answer stream ended without a reply.')
+        try {
+          await run()
+          if (nothingYet()) throw new Error('The answer stream ended without a reply.')
+        } catch (e) {
+          // a dropped connection before anything arrived: one more try on its own, before bothering the user
+          if (ctrl.signal.aborted || !nothingYet()) throw e
+          setStream({ text: '', blocks: [], retrying: true })
+          await sleep(1200)
+          if (ctrl.signal.aborted) throw e
+          setStream({ text: '', blocks: [] })
+          await run()
+        }
       } catch (e) {
-        // a dropped connection before anything arrived: one more try on its own, before bothering the user
-        if (ctrl.signal.aborted || !nothingYet()) throw e
-        setStream({ text: '', blocks: [], retrying: true })
-        await sleep(1200)
-        if (ctrl.signal.aborted) throw e
-        setStream({ text: '', blocks: [] })
-        await run()
+        failure = e
+      } finally {
+        release()
       }
+    })()
+    await released
+    try {
+      if (failure) throw failure
       reply =
         acc.final ??
         (acc.text || acc.blocks.length > 0
@@ -225,8 +247,13 @@ export function ChatPane({
         if (r.summary) summaryRef.current = r.summary
         if (r.tool_calls?.some((c) => DSS_TOOLS.includes(c.name))) void qc.invalidateQueries({ queryKey: ['dss'] })
         setMessages((m) => [...m, r])
-        if (id && !r.error) await persist(id, r)
-        void qc.invalidateQueries({ queryKey: ['conversations'] })
+        settleRef.current = (async () => {
+          await streaming
+          const full = acc.summary ? { ...r, summary: acc.summary } : r
+          if (full.summary) summaryRef.current = full.summary
+          if (id && !r.error) await persist(id, full)
+          void qc.invalidateQueries({ queryKey: ['conversations'] })
+        })()
       }
       abortRef.current = null
       setStream(null)

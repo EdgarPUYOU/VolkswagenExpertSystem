@@ -33,6 +33,8 @@ const MAX_TOOL_CHARS: usize = 8000;
 /// old 1500 limit returned no answer at all), so it is generous.
 const MAX_ANSWER_TOKENS: u32 = 6000;
 const MAX_SUMMARY_TOKENS: u32 = 1500;
+/// The summary is a nicety, so it gets a short leash (retries included); past it the rule summary is used.
+const SUMMARY_TIMEOUT: Duration = Duration::from_secs(12);
 const CALL_TIMEOUT: Duration = Duration::from_secs(60);
 /// Waits before each retry of a model call that failed in a way that may pass (a busy provider, a dropped connection).
 /// Two retries at most: a user who still sees an error presses Retry in the chat.
@@ -521,7 +523,7 @@ pub async fn summarize<B: ChatBackend>(backend: Option<&B>, model: &str, previou
             "temperature": 0.1,
             "max_tokens": MAX_SUMMARY_TOKENS
         });
-        if let Ok(resp) = b.complete(body).await {
+        if let Ok(Ok(resp)) = tokio::time::timeout(SUMMARY_TIMEOUT, b.complete(body)).await {
             if let Some(t) = resp["choices"][0]["message"]["content"].as_str().map(str::trim).filter(|t| !t.is_empty()) {
                 return clip(t, MAX_SUMMARY);
             }
