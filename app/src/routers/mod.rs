@@ -126,6 +126,8 @@ pub fn router(state: AppState) -> Router {
         .route("/api/dss/resources", get(dss_kinds))
         .route("/api/dss/resources/{kind}", get(dss_catalogue))
         .route("/api/dss/preview", post(dss_preview))
+        .route("/api/dss/drafts", get(dss_draft_find).post(dss_draft_create))
+        .route("/api/dss/drafts/{id}", get(dss_draft_get).put(dss_draft_put))
         .route("/api/dss/scenarios", get(dss_list).post(dss_create))
         .route("/api/dss/scenarios/{id}", get(dss_get).patch(dss_update).delete(dss_delete))
         .route("/api/dss/scenarios/{id}/judgments", put(dss_put_judgments).delete(dss_delete_judgment))
@@ -428,19 +430,39 @@ async fn dashboard(State(s): State<AppState>) -> ApiResult {
     Ok(Json(json!(questions::dashboard(&snap, &today()).map_err(fail)?)))
 }
 
+/// The reply as JSON with the running summary added: the earlier summary compacted together with this exchange.
+/// `use_model` is false for a keyword-planner reply, which gets the rule summary without another model call.
+async fn reply_json(s: &AppState, req: &ChatRequest, reply: &chat::Reply, use_model: bool) -> Value {
+    let previous = req.summary.as_deref().unwrap_or("");
+    let backend = if use_model { s.backend.as_deref() } else { None };
+    let summary = llm::summarize(backend, &s.llm.model, previous, &req.message, &reply.text).await;
+    let mut v = json!(reply);
+    v["summary"] = json!(summary);
+    v
+}
+
+/// The decision the conversation is working on (its draft, or the decision that became), described for the prompt.
+fn decision_context(s: &AppState, req: &ChatRequest, snap: &Snapshot, md: &MarketData) -> Option<String> {
+    let conv = req.conversation_id.as_deref()?;
+    let conn = s.db.lock().ok()?;
+    chat::conversation_decision(&conn, snap, md, conv)
+}
+
 async fn chat(State(s): State<AppState>, Json(req): Json<ChatRequest>) -> ApiResult {
     let (snap, md, sd) = sales_ctx(&s).map_err(fail)?;
     if let Some(backend) = &s.backend {
-        let cx = llm::Ctx { kg: &s.kg, snap: &snap, md: &md, sd: &sd, db: Some(&s.db) };
+        let decision = decision_context(&s, &req, &snap, &md);
+        let cx = llm::Ctx { kg: &s.kg, snap: &snap, md: &md, sd: &sd, db: Some(&s.db), pane: req.context.as_ref(), decision: decision.as_deref(), summary: req.summary.as_deref() };
         match llm::answer(backend, &s.llm, &cx, &req.message, &req.history, &today()).await {
-            Ok(reply) => return Ok(Json(json!(reply))),
+            Ok(reply) => return Ok(Json(reply_json(&s, &req, &reply, true).await)),
             Err(e) => tracing::warn!(error = %format!("{e:#}"), "model call failed, using the rule planner"),
         }
         let mut reply = chat::plan(&s.kg, &snap, &md, &sd, &req.message, &today()).map_err(fail)?;
         reply.text = format!("The language model could not be reached, so this answer comes from keyword matching. {}", reply.text);
-        return Ok(Json(json!(reply)));
+        return Ok(Json(reply_json(&s, &req, &reply, false).await));
     }
-    Ok(Json(json!(chat::plan(&s.kg, &snap, &md, &sd, &req.message, &today()).map_err(fail)?)))
+    let reply = chat::plan(&s.kg, &snap, &md, &sd, &req.message, &today()).map_err(fail)?;
+    Ok(Json(reply_json(&s, &req, &reply, false).await))
 }
 
 /// The chat as Server-Sent Events: `text` pieces as the model writes them, `tool` and `blocks` while tools
@@ -466,7 +488,8 @@ async fn run_chat_stream(s: &AppState, req: &ChatRequest, tx: &tokio::sync::mpsc
     let today = today();
     let mut note = None;
     if let Some(backend) = &s.backend {
-        let cx = llm::Ctx { kg: &s.kg, snap: &snap, md: &md, sd: &sd, db: Some(&s.db) };
+        let decision = decision_context(s, req, &snap, &md);
+        let cx = llm::Ctx { kg: &s.kg, snap: &snap, md: &md, sd: &sd, db: Some(&s.db), pane: req.context.as_ref(), decision: decision.as_deref(), summary: req.summary.as_deref() };
         let mut emit = |ev: llm::Event| {
             let v = match ev {
                 llm::Event::Text(delta) => json!({ "type": "text", "delta": delta }),
@@ -477,7 +500,7 @@ async fn run_chat_stream(s: &AppState, req: &ChatRequest, tx: &tokio::sync::mpsc
         };
         match llm::answer_stream(backend, &s.llm, &cx, &req.message, &req.history, &today, &mut emit).await {
             Ok(reply) => {
-                let _ = tx.send(json!({ "type": "done", "reply": reply }));
+                let _ = tx.send(json!({ "type": "done", "reply": reply_json(s, req, &reply, true).await }));
                 return Ok(());
             }
             Err(e) => {
@@ -491,7 +514,7 @@ async fn run_chat_stream(s: &AppState, req: &ChatRequest, tx: &tokio::sync::mpsc
     if let Some(n) = note {
         reply.text = format!("{n}{}", reply.text);
     }
-    let _ = tx.send(json!({ "type": "done", "reply": reply }));
+    let _ = tx.send(json!({ "type": "done", "reply": reply_json(s, req, &reply, false).await }));
     Ok(())
 }
 
@@ -699,6 +722,46 @@ fn not_found(what: &str, id: i64) -> (StatusCode, String) {
 
 fn db(s: &AppState) -> Result<std::sync::MutexGuard<'_, rusqlite::Connection>, (StatusCode, String)> {
     s.db.lock().map_err(internal)
+}
+
+#[derive(Deserialize)]
+struct DraftQuery {
+    conversation_id: String,
+}
+
+#[derive(Deserialize)]
+struct DraftCreate {
+    conversation_id: Option<String>,
+    #[serde(default)]
+    data: Option<Value>,
+}
+
+#[derive(Deserialize)]
+struct DraftPut {
+    data: Option<Value>,
+    scenario_id: Option<i64>,
+}
+
+/// The draft a conversation is working on, or null.
+async fn dss_draft_find(State(s): State<AppState>, Query(q): Query<DraftQuery>) -> ApiResult {
+    let conn = db(&s)?;
+    Ok(Json(json!(dss::drafts::for_conversation(&conn, &q.conversation_id).map_err(fail)?)))
+}
+
+async fn dss_draft_create(State(s): State<AppState>, Json(req): Json<DraftCreate>) -> Result<(StatusCode, Json<Value>), (StatusCode, String)> {
+    let conn = db(&s)?;
+    let d = dss::drafts::create(&conn, req.conversation_id.as_deref(), &req.data.unwrap_or_else(|| json!({}))).map_err(fail)?;
+    Ok((StatusCode::CREATED, Json(json!(d))))
+}
+
+async fn dss_draft_get(State(s): State<AppState>, Path(id): Path<i64>) -> ApiResult {
+    let conn = db(&s)?;
+    Ok(Json(json!(dss::drafts::get(&conn, id).map_err(fail)?.ok_or_else(|| not_found("draft", id))?)))
+}
+
+async fn dss_draft_put(State(s): State<AppState>, Path(id): Path<i64>, Json(req): Json<DraftPut>) -> ApiResult {
+    let conn = db(&s)?;
+    Ok(Json(json!(dss::drafts::put(&conn, id, req.data.as_ref(), req.scenario_id).map_err(fail)?.ok_or_else(|| not_found("draft", id))?)))
 }
 
 async fn dss_kinds() -> ApiResult {
