@@ -145,9 +145,9 @@ Built with shadcn/ui (Card, Table, Tabs, Dialog, Sheet, Select, Slider, Command 
 
 Build priority follows the build order in section 9: modules 1, 3, 4, 5 and the first part of 2 for the first demo.
 
-### 2.8 Chat bubble and the language-model seam
+### 2.8 Copilot and the language-model seam
 
-A floating "Ask the data" bubble is available on every page. It answers questions by calling the same analyses as the pages and draws the result in the conversation: KPI tiles, tables, bar charts and links to the matching page. The conversation survives page changes and reloads (browser session storage).
+The "Copilot" page (`/copilot` and `/copilot/:id`) replaces the old floating bubble. It answers questions by calling the same analyses as the pages and draws the result in the conversation: KPI tiles, tables, bar charts and links to the matching page. Layout: app nav, conversation sidebar (history grouped Today, Yesterday, Previous 7 days, Older, with search, rename and delete), chat pane. Conversations are stored server-side in SQLite (`chat_conversations`, `chat_messages`; migration 008, `chat_history.rs`) with `GET/POST /api/conversations` (`?q=` searches), `GET/PATCH/DELETE /api/conversations/{id}` and `POST /api/conversations/{id}/messages`. The chat engine endpoints below are unchanged.
 
 Backend (`services/chat.rs`):
 
@@ -160,7 +160,7 @@ Connecting a language model later only replaces the planner; the tools, the endp
 1. Read the key from the environment (`AI_API_KEY`, optional `AI_BASE_URL` and `AI_MODEL`, loaded from `.env`; **done**, see `config.rs`); keep it on the server and never send it to the browser. Add an HTTP client crate for the call.
 2. Send the user's message (and the history the request carries) with `chat::tools()` as the tool list (converted to OpenAI function format; **done in `services/llm.rs` with the `async-openai` SDK against DeepSeek**) and a system prompt that says: answer only from tool results, state that the data is synthetic, and use `list_entities` to resolve names.
 3. On a tool-use response, run `chat::call_tool` in-process and return the `summary` plus a trimmed `data` as the tool result. Keep the returned `blocks` for the UI. Repeat until the model gives a final answer.
-4. Return a `Reply` whose `text` is the model's answer, `blocks` are the collected blocks, `tool_calls` lists what ran, and `planner` is `"llm"`; set `llm: true` in `/api/chat/status` (the bubble then labels itself "Language model with tools").
+4. Return a `Reply` whose `text` is the model's answer, `blocks` are the collected blocks, `tool_calls` lists what ran, and `planner` is `"llm"`; set `llm: true` in `/api/chat/status` (the Copilot page then labels itself "Language model with tools").
 5. Keep the rule-based planner as the fallback when no key is set or the call fails.
 
 ## 3. Reasoning without a reasoner

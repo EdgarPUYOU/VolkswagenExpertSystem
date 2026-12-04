@@ -151,6 +151,12 @@ Goal: every answer can show the exact chain of knowledge-graph facts behind it a
 - A language model (DeepSeek through the OpenAI SDK) answers when `AI_API_KEY` is set; otherwise the rule-based planner does. See the language-model section below.
 - 43 Rust tests pass in total.
 
+### Copilot page
+
+- The floating "Ask the data" bubble is replaced by a full page, "Copilot", at `/copilot` and `/copilot/:id` (app nav, conversation sidebar, chat pane).
+- History is now stored on the server in SQLite (migration `008_chat_history.sql`, `app/src/chat_history.rs`), not in the browser. Sidebar groups by Today, Yesterday, Previous 7 days and Older, with search, rename and delete.
+- API: `GET/POST /api/conversations` (`?q=` search), `GET/PATCH/DELETE /api/conversations/{id}`, `POST /api/conversations/{id}/messages`. The `/api/chat*` endpoints are unchanged.
+
 ### Findings
 
 - Oxigraph queries see only the default graph unless told otherwise. With one named graph per file, every query returned 0 rows until the adapter set the default graph to the union of all graphs.
