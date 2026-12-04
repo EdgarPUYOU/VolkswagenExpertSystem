@@ -173,6 +173,11 @@ Goal: every answer can show the exact chain of knowledge-graph facts behind it a
 - `get_runs` lists and compares runs; a capabilities section in the knowledge base lets the Copilot say what it can and cannot do (checked with the real model: capability list, two labelled runs compared, a delete request declined).
 - Not done: more than one decision per conversation (start a new chat), the model suggesting pairwise values was not exercised with the real model.
 
+### Loading state and retries in the Copilot
+
+- While a reply is in flight the chat shows its status inline, under the answer being written (`ThinkingIndicator.tsx`): a spinner, a verb that changes every couple of seconds (Thinking, Finagling, Pondering and so on), elapsed seconds from 3 s, and plain words while a tool runs ("Running the scenario"). It stays until the last word. The chat keeps itself pinned to the bottom while charts and tables grow (a `ResizeObserver`), unless the user scrolled up. Respects reduced motion.
+- Retries, in layers. The server retries a model call that failed in a way that may pass (rate limit, 5xx, overload, dropped connection) up to twice with a short wait; a rejected key, a bad request, a too-long context and a timeout are not retried, and a streamed call is never retried once text was shown (`is_transient`, `retry_delay` in `llm.rs`). When the model still fails, the keyword planner answers and the reply is marked `degraded`. The web app retries once on its own when the connection drops before anything arrives ("Connection lost, trying again"). A failed answer shows a Retry button and a keyword fallback shows "Try again with the AI"; either asks the same question again without a second user bubble. Failed answers are not stored in the history.
+
 ### Findings
 
 - Oxigraph queries see only the default graph unless told otherwise. With one named graph per file, every query returned 0 rows until the adapter set the default graph to the union of all graphs.
