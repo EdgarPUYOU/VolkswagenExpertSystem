@@ -3,6 +3,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 'react'
 import { BlockView } from '@/components/chat/BlockView'
 import { Markdown } from '@/components/chat/Markdown'
+import { ThinkingIndicator } from './ThinkingIndicator'
 import { Button } from '@/components/ui/button'
 import { api, streamChat, type ChatBlock, type ChatStreamEvent, type StoredMessage } from '@/lib/api'
 
@@ -88,6 +89,28 @@ export function ChatPane({
   useEffect(() => {
     endRef.current?.scrollIntoView({ block: 'end' })
   }, [messages, stream, loading])
+
+  // Charts and tables grow after they are added, so scrolling once per update leaves the status line below the fold.
+  // While a reply is coming the chat stays at the bottom, unless the user scrolled up to read something.
+  const scrollRef = useRef<HTMLDivElement>(null)
+  const contentRef = useRef<HTMLDivElement>(null)
+  const pinned = useRef(true)
+  const onScroll = () => {
+    const el = scrollRef.current
+    if (el) pinned.current = el.scrollHeight - el.scrollTop - el.clientHeight < 160
+  }
+  useEffect(() => {
+    const content = contentRef.current
+    if (!busy || !content || typeof ResizeObserver === 'undefined') return
+    pinned.current = true
+    const watch = new ResizeObserver(() => {
+      const el = scrollRef.current
+      if (el && pinned.current) el.scrollTo({ top: el.scrollHeight })
+    })
+    watch.observe(content)
+    return () => watch.disconnect()
+  }, [busy])
+
 
   const persist = async (id: string, m: StoredMessage) => {
     try {
@@ -209,8 +232,8 @@ export function ChatPane({
 
   return (
     <div className="bg-foreground/10 flex h-full min-h-0 flex-1 flex-col">
-      <div className="flex-1 overflow-y-auto">
-        <div className="mx-auto flex min-h-full w-full max-w-3xl flex-col gap-4 px-4 py-6">
+      <div ref={scrollRef} onScroll={onScroll} className="flex-1 overflow-y-auto">
+        <div ref={contentRef} className="mx-auto flex min-h-full w-full max-w-3xl flex-col gap-4 px-4 py-6">
           {loading && <p className="text-muted-foreground text-sm">Loading chat…</p>}
           {loadError && <p className="text-destructive text-sm">Could not load this chat. It may have been deleted.</p>}
           {empty && !loadError && (
@@ -248,21 +271,23 @@ export function ChatPane({
               </div>
             ),
           )}
-          {busy &&
-            (stream && (stream.text || stream.blocks.length > 0 || stream.tool) ? (
-              <div className="bg-card space-y-2 rounded-2xl border border-foreground/25 px-4 py-3 text-sm shadow-sm">
-                {stream.text && (
-                  <>
-                    <Markdown>{stream.text}</Markdown>
-                    <span aria-hidden className="bg-foreground/50 inline-block h-3.5 w-1.5 animate-pulse align-text-bottom" />
-                  </>
-                )}
-                {stream.blocks.map((b, j) => <BlockView key={j} block={b} onPane={onPane} />)}
-                {stream.tool && <div className="text-muted-foreground text-xs">Running {stream.tool}…</div>}
-              </div>
-            ) : (
-              <div className="text-muted-foreground text-sm">Working on it…</div>
-            ))}
+          {busy && stream && (stream.text || stream.blocks.length > 0) && (
+            <div className="bg-card space-y-2 rounded-2xl border border-foreground/25 px-4 py-3 text-sm shadow-sm">
+              {stream.text && (
+                <>
+                  <Markdown>{stream.text}</Markdown>
+                  <span aria-hidden className="bg-foreground/50 inline-block h-3.5 w-1.5 animate-pulse align-text-bottom" />
+                </>
+              )}
+              {stream.blocks.map((b, j) => <BlockView key={j} block={b} onPane={onPane} />)}
+            </div>
+          )}
+          {/* the status of the reply in the flow of the chat: from the question to the last word, also after charts arrive and the text is still being written */}
+          {busy && (
+            <div className="px-1">
+              <ThinkingIndicator tool={stream?.tool} />
+            </div>
+          )}
           <div ref={endRef} />
         </div>
       </div>
