@@ -171,7 +171,7 @@ export function PairwiseEditor({
   if (n < 2) return <p className="text-muted-foreground text-sm">Needs at least two items to compare.</p>
 
   return (
-    <div className="space-y-4">
+    <div className="@container space-y-4">
       {note && <p className="text-muted-foreground text-sm">{note}</p>}
       <div className="flex flex-wrap items-center gap-2 text-sm">
         <Badge variant="outline">
@@ -228,7 +228,7 @@ export function PairwiseEditor({
             const a = items.find((x) => x.id === d.i)?.label ?? d.i
             const b = items.find((x) => x.id === d.j)?.label ?? d.j
             return (
-              <div key={`${d.i}-${d.j}-${k}`} className="grid items-center gap-2 text-sm md:grid-cols-[1fr_1fr_auto]">
+              <div key={`${d.i}-${d.j}-${k}`} className="grid items-center gap-2 text-sm @xl:grid-cols-[1fr_1fr_auto]">
                 <div>
                   <div className="font-medium">
                     {a} vs {b}
@@ -266,7 +266,7 @@ export function PairwiseEditor({
           const value = valueOf(js, scope, a.id, b.id)
           const derived = measured ? matrix[i][j] : undefined
           return (
-            <div key={`${a.id}-${b.id}`} className={cn('grid items-start gap-2 rounded-lg border p-2 md:grid-cols-[minmax(0,1fr)_minmax(0,1.2fr)_minmax(0,1fr)_auto]', marks[`${i},${j}`] === 'warn' && 'border-amber-500')}>
+            <div key={`${a.id}-${b.id}`} className={cn('grid items-start gap-2 rounded-lg border p-2 @2xl:grid-cols-[minmax(0,1fr)_minmax(0,1.2fr)_minmax(0,1fr)_auto]', marks[`${i},${j}`] === 'warn' && 'border-amber-500')}>
               <div className="text-sm">
                 <div className="font-medium">
                   {a.label} <span className="text-muted-foreground">vs</span> {b.label}

@@ -99,6 +99,8 @@ export function DssWizard({ props, rev, scenarioId, conversationId, onScenario, 
             if (found.scenario_id) onScenario(found.scenario_id)
           } else {
             const made = await dss.draftCreate(conversationId, EMPTY as unknown as Record<string, unknown>)
+            // a pane opened on a saved decision (from the URL) in a chat that has no draft: tie the chat to that decision
+            if (scenarioId) await dss.draftPut(made.id, { scenario_id: scenarioId })
             if (!cancelled) {
               saved.current = JSON.stringify(EMPTY)
               setDraftId(made.id)

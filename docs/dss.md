@@ -102,7 +102,7 @@ The pane and the chat talk both ways:
 - **Pane to chat.** Every question carries `context`: the step, the draft or the saved decision (options, criteria, each pairwise group with its judged count, CR and
   worst pair). `llm::pane_context` adds it to the system prompt as data, so "what does 5 mean here?" or "why is my CR high?" is answered about the pair on screen.
   **Ask Copilot** buttons send a prefilled question for the current step or group.
-- **Chat to pane.** `update_wizard` fills the draft, moves to a step, or sends `suggestions` for a group (needs `scenario_id`; names are resolved to ids, values must be on 1/9 to 9).
+- **Chat to pane.** `update_wizard` fills the draft, moves to a step, or sends `suggestions` for a group (needs `scenario_id`; names are resolved to ids, values must be on 1/9 to 9 and are snapped to the nearest Saaty scale value).
   Tools return a `pane` block with `action` `open` or `update`; the pane has to merge each one (`rev` changes every time).
 
 Options need not come from the data. After a scenario answer and a few strategies in the chat, "create a DSS for these" makes the model open the wizard with
