@@ -25,14 +25,28 @@ Three things steer the decision. Change them together.
 3. **Rule planner** (`chat::plan`). Fallback when no API key is set or the model call fails.
    Keyword matching only; it cannot judge intent. Small talk is handled before keyword rules.
 
+## Pane context
+
+The web app sends `context` (what the open side pane shows) with each question; `llm::pane_context` puts it in the system prompt. It is data from the browser, so it
+must stay in a section the prompt calls data, never instructions. If you rename a step, a field or a tool the pane uses, change the pane code, the tool descriptions and
+`pane_context` together.
+
+## The conversation's decision and the summary
+
+Each request carries `conversation_id` and the running `summary`. The server describes the conversation's current decision (its latest draft, or the scenario that draft became) in the system prompt, and
+adds the summary as "Conversation so far, compacted" while sending fewer raw turns. Both are data, not instructions. The method text the Copilot explains from is `app/src/services/dss/knowledge.md`: when
+the builder's behaviour changes (a new weighting method, a new step), change that file with `docs/dss.md`. Findings of `review_decision` are computed in `dss_advice.rs`; add a check there, with a test,
+rather than telling the prompt to look for it. The capabilities section of `knowledge.md` lists what the Copilot can and cannot do with decisions; update it whenever a tool is added, removed or limited.
+
 ## Keep the domain summary in sync
 
 The summary in `system_prompt()` is hand-written and lists entity names. When the data changes,
 update it, or the model will claim things that are not there:
 
-- models, suppliers, indices, markets, competitors: seed data and the ontology
+- models: created, edited and deleted in the UI and stored in SQLite (`docs/models.md`), so they change at runtime.
+- suppliers, indices, markets, competitors: seed data and the ontology
   (`ontology/`, `app/src/seed.rs`). Current names come from the `list_entities` tool.
-- a new tool or a removed tool (the latest are `rank_options`, which ranks suppliers, models or sites and shares its measures with the DSS builder in `app/src/services/dss/resources.rs`, and the decision tools in `app/src/services/chat/dss_tools.rs`: `propose_decision`, `create_decision`, `list_decisions`, `set_judgments`, `run_decision`, `mark_final_run`; the ones that save must keep requiring `confirmed: true`, see `docs/dss.md`): update its description in `chat::tools()` and the coverage
+- a new tool or a removed tool (the latest are `rank_options`, which ranks suppliers, models or sites and shares its measures with the DSS builder in `app/src/services/dss/resources.rs`, and the decision tools in `app/src/services/chat/dss_tools.rs`: `dss_knowledge`, `get_decision`, `get_runs`, `review_decision` and `propose_criteria` (explain, read, judge and improve a decision, `dss_advice.rs`), `open_decision_wizard` and `update_wizard` (drive the wizard side pane, the preferred way to build a decision, see `docs/dss.md`), `propose_decision`, `create_decision`, `list_decisions`, `set_judgments`, `run_decision`, `mark_final_run`; the ones that save must keep requiring `confirmed: true`, see `docs/dss.md`): update its description in `chat::tools()` and the coverage
   sentence in the prompt.
 - out-of-scope list: extend it when users keep asking for something the tools cannot answer.
 

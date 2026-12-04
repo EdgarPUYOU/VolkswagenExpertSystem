@@ -1,9 +1,11 @@
 mod auth;
 mod bench;
+mod chat_history;
 mod config;
 mod db;
 mod facts;
 mod kg;
+mod models;
 mod routers;
 mod seed;
 mod services;
@@ -137,6 +139,8 @@ async fn main() -> Result<()> {
                 kg: Arc::new(kg),
                 db: Arc::new(Mutex::new(conn)),
                 graphs: Arc::new(graphs),
+                ontology_dir: Arc::new(cli.config.ontology_dir.clone()),
+                rules_dir: Arc::new(cli.config.rules_dir.clone()),
                 llm: Arc::new(llm_cfg.clone()),
                 auth: auth::Auth::from_config(&cli.config.app_user, cli.config.app_password.as_ref()),
                 backend: services::llm::SdkBackend::new(&llm_cfg).map(Arc::new),

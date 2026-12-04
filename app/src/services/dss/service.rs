@@ -27,11 +27,15 @@ pub struct CreateRequest {
     pub spec: Option<DssSpec>,
 }
 
-#[derive(Deserialize, Debug, Clone)]
+#[derive(Deserialize, serde::Serialize, Debug, Clone)]
 pub struct NewCriterion {
     pub label: String,
     #[serde(default)]
     pub direction: Direction,
+    /// Makes this a sub-criterion: the label (or id) of another criterion, which must come earlier in the list
+    /// or already be in the spec. That criterion becomes a group.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
 }
 
 /// Append the user's own criteria. Ids come from the label and never collide with an existing id.
@@ -52,7 +56,21 @@ fn add_own_criteria(spec: &mut DssSpec, own: &[NewCriterion]) -> Result<()> {
             id = format!("{base}_{n}");
             n += 1;
         }
-        spec.criteria.push(Criterion { id, label: label.to_string(), direction: c.direction, unit: None, metric: None, parent: None, values: Default::default() });
+        let parent = match c.parent.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+            None => None,
+            Some(p) => {
+                let Some(pi) = spec.criteria.iter().position(|x| x.id == p || x.label.eq_ignore_ascii_case(p)) else {
+                    return bad(format!("the parent '{p}' of '{label}' is not a criterion that comes before it"));
+                };
+                // a group holds no values of its own
+                let parent = &mut spec.criteria[pi];
+                if parent.metric.is_some() || !parent.values.is_empty() {
+                    return bad(format!("'{}' is measured from the data and cannot have sub-criteria", parent.label));
+                }
+                Some(parent.id.clone())
+            }
+        };
+        spec.criteria.push(Criterion { id, label: label.to_string(), direction: c.direction, unit: None, metric: None, parent, values: Default::default() });
     }
     Ok(())
 }
@@ -156,9 +174,9 @@ mod tests {
         let (conn, snap, md) = world();
         let mut r = req(3);
         r.criteria = vec![
-            NewCriterion { label: "Vendor trust".into(), direction: Direction::Benefit },
-            NewCriterion { label: " Annual spend ".into(), direction: Direction::Cost },
-            NewCriterion { label: "Annual spend".into(), direction: Direction::Cost },
+            NewCriterion { label: "Vendor trust".into(), direction: Direction::Benefit, parent: None },
+            NewCriterion { label: " Annual spend ".into(), direction: Direction::Cost, parent: None },
+            NewCriterion { label: "Annual spend".into(), direction: Direction::Cost, parent: None },
         ];
         let id = create(&conn, &snap, &md, r).unwrap();
         let s = store::get(&conn, id).unwrap().unwrap();
@@ -175,7 +193,7 @@ mod tests {
         let (conn, snap, md) = world();
         let mut r = req(3);
         r.metrics.clear();
-        r.criteria = vec![NewCriterion { label: "Strategic fit".into(), direction: Direction::Benefit }];
+        r.criteria = vec![NewCriterion { label: "Strategic fit".into(), direction: Direction::Benefit, parent: None }];
         let id = create(&conn, &snap, &md, r).unwrap();
         let s = store::get(&conn, id).unwrap().unwrap();
         assert_eq!(s.spec.criteria.len(), 1);
@@ -186,11 +204,11 @@ mod tests {
     fn own_criteria_also_extend_a_custom_spec_and_blank_names_are_rejected() {
         let (conn, snap, md) = world();
         let spec: DssSpec = serde_json::from_str(r#"{"alternatives":[{"id":"a","label":"A"},{"id":"b","label":"B"}],"criteria":[{"id":"fit","label":"Fit"}]}"#).unwrap();
-        let id = create(&conn, &snap, &md, CreateRequest { name: "M".into(), spec: Some(spec), criteria: vec![NewCriterion { label: "Fit".into(), direction: Direction::Benefit }], ..Default::default() }).unwrap();
+        let id = create(&conn, &snap, &md, CreateRequest { name: "M".into(), spec: Some(spec), criteria: vec![NewCriterion { label: "Fit".into(), direction: Direction::Benefit, parent: None }], ..Default::default() }).unwrap();
         let ids: Vec<String> = store::get(&conn, id).unwrap().unwrap().spec.criteria.iter().map(|c| c.id.clone()).collect();
         assert_eq!(ids, vec!["fit", "fit_2"]);
         let mut r = req(3);
-        r.criteria = vec![NewCriterion { label: "  ".into(), direction: Direction::Benefit }];
+        r.criteria = vec![NewCriterion { label: "  ".into(), direction: Direction::Benefit, parent: None }];
         assert!(create(&conn, &snap, &md, r).is_err());
         let n: i64 = conn.query_row("SELECT COUNT(*) FROM dss_scenarios", [], |x| x.get(0)).unwrap();
         assert_eq!(n, 1, "the rejected request stored nothing");
@@ -215,5 +233,30 @@ mod tests {
         let id = create(&conn, &snap, &md, req(1)).unwrap();
         let sc = store::get(&conn, id).unwrap().unwrap();
         assert!(preview(&sc.spec, &[]).is_err());
+    }
+
+    #[test]
+    fn own_criteria_can_have_sub_criteria_that_come_after_their_parent() {
+        let (conn, snap, md) = world();
+        let mut r = req(3);
+        r.criteria = vec![
+            NewCriterion { label: "Support".into(), direction: Direction::Benefit, parent: None },
+            NewCriterion { label: "Hotline".into(), direction: Direction::Benefit, parent: Some("support".into()) },
+            NewCriterion { label: "Training".into(), direction: Direction::Benefit, parent: Some("Support".into()) },
+            NewCriterion { label: "Languages".into(), direction: Direction::Benefit, parent: Some("Hotline".into()) },
+        ];
+        let id = create(&conn, &snap, &md, r).unwrap();
+        let sc = store::get(&conn, id).unwrap().unwrap();
+        let parent_of = |l: &str| sc.spec.criteria.iter().find(|c| c.label == l).unwrap().parent.clone();
+        assert_eq!(parent_of("Hotline").as_deref(), Some("support"));
+        assert_eq!(parent_of("Languages").as_deref(), Some("hotline"));
+        assert!(parent_of("Support").is_none());
+        // a parent that is not earlier in the list, or is measured, is refused
+        let mut late = req(3);
+        late.criteria = vec![NewCriterion { label: "Hotline".into(), direction: Direction::Benefit, parent: Some("Support".into()) }, NewCriterion { label: "Support".into(), direction: Direction::Benefit, parent: None }];
+        assert!(create(&conn, &snap, &md, late).is_err());
+        let mut measured = req(3);
+        measured.criteria = vec![NewCriterion { label: "Capex".into(), direction: Direction::Cost, parent: Some("annual_spend".into()) }];
+        assert!(create(&conn, &snap, &md, measured).unwrap_err().to_string().contains("measured"));
     }
 }

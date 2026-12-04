@@ -12,6 +12,50 @@ export interface Health {
   kg_triples: number | null
 }
 
+// ---- models
+
+export interface ModelDoc {
+  iri: string
+  id: string
+  label: string
+  brand: string
+  vehicle_type: string | null
+  powertrain: string
+  engine: string | null
+  seat_model: string | null
+  seats: number | null
+  co2: number | null
+  price_segment: string | null
+  rating: number | null
+  price: number
+  planned: number
+  produced: number
+  overhead: number | null
+  markets: string[]
+  components: string[]
+  competitors: string[]
+  interests: string[]
+  uses: string[]
+}
+
+export interface ModelOption {
+  iri: string
+  label: string
+}
+
+export interface ModelOptions {
+  brands: ModelOption[]
+  vehicle_types: ModelOption[]
+  powertrains: ModelOption[]
+  engines: ModelOption[]
+  seat_models: ModelOption[]
+  markets: ModelOption[]
+  components: ModelOption[]
+  competitors: ModelOption[]
+  interests: ModelOption[]
+  uses: ModelOption[]
+}
+
 // ---- scenarios
 
 export interface ShockSpec {
@@ -345,12 +389,18 @@ export type ChatBlock =
   | { type: 'table'; title: string; columns: string[]; rows: string[][] }
   | { type: 'bars'; title: string; unit: string; items: { label: string; value: number }[] }
   | { type: 'link'; label: string; to: string; shocks?: ShockSpec[] }
+  /** Opens or changes a side pane next to the chat; drawn in the chat only as a small button. */
+  | { type: 'pane'; pane: string; action: 'open' | 'update'; props: Record<string, unknown> }
 
 export interface ChatReply {
   text: string
   blocks: ChatBlock[]
   tool_calls: { name: string; args: unknown }[]
   planner: string
+  /** The conversation so far, compacted, including this exchange. Send it back with the next question. */
+  summary?: string
+  /** The model could not be reached, so the keyword planner answered; the chat can offer to try the model again. */
+  degraded?: boolean
 }
 
 export type ChatStreamEvent =
@@ -365,6 +415,32 @@ export interface ChatStatus {
   planner: string
   llm: boolean
   suggestions: string[]
+}
+
+// ---- copilot history
+
+export interface Conversation {
+  id: string
+  title: string
+  created_at: string
+  updated_at: string
+}
+
+export interface StoredMessage {
+  id?: number
+  role: 'user' | 'assistant'
+  text: string
+  blocks?: ChatBlock[] | null
+  tool_calls?: ChatReply['tool_calls'] | null
+  error?: boolean
+  /** After an assistant answer: the conversation so far, compacted. */
+  summary?: string | null
+  /** Runtime only: answered by keyword matching because the model failed. Offers a retry. */
+  degraded?: boolean
+}
+
+export interface ConversationDoc extends Conversation {
+  messages: StoredMessage[]
 }
 
 // ---- explain graph
@@ -440,8 +516,22 @@ export async function streamChat(
   history: ChatHistory,
   onEvent: (ev: ChatStreamEvent) => void,
   signal?: AbortSignal,
+  extra?: {
+    /** What the open side pane shows, so the model can explain it. */
+    context?: Record<string, unknown> | null
+    /** The conversation, so the server can look up the decision it is working on. */
+    conversationId?: string
+    /** The summary that came back with the last answer. */
+    summary?: string
+  },
 ): Promise<void> {
-  const body = JSON.stringify({ message, history })
+  const body = JSON.stringify({
+    message,
+    history,
+    ...(extra?.context ? { context: extra.context } : {}),
+    ...(extra?.conversationId ? { conversation_id: extra.conversationId } : {}),
+    ...(extra?.summary ? { summary: extra.summary } : {}),
+  })
   const headers = { 'content-type': 'application/json' }
   const res = await fetch('/api/chat/stream', { method: 'POST', headers, body, signal })
   if (!res.ok || !res.body) {
@@ -661,6 +751,17 @@ export const api = {
   health: () => get<Health>('/health'),
   graphs: () => get<GraphStat[]>('/api/kg/graphs'),
   models: () => get<Row[]>('/api/models'),
+  modelOptions: () => get<ModelOptions>('/api/models/options'),
+  model: (id: string) => get<ModelDoc>(`/api/models/${encodeURIComponent(id)}`),
+  createModel: (doc: Partial<ModelDoc>) =>
+    request<ModelDoc>('/api/models', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(doc) }),
+  updateModel: (id: string, doc: Partial<ModelDoc>) =>
+    request<ModelDoc>(`/api/models/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(doc),
+    }),
+  deleteModel: (id: string) => request<{ deleted: string }>(`/api/models/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   contracts: () => get<Row[]>('/api/contracts'),
   dashboard: () => get<Dashboard>('/api/dashboard'),
   series: () => get<Series[]>('/api/market/series'),
@@ -693,6 +794,23 @@ export const api = {
       body: JSON.stringify(req),
     }),
   graphEntities: (qs: string) => get<GraphEntity[]>(`/api/graph/entities${q({ q: qs, limit: 20 })}`),
+  conversations: (search = '') => get<Conversation[]>(`/api/conversations${q({ q: search || undefined })}`),
+  conversation: (id: string) => get<ConversationDoc>(`/api/conversations/${encodeURIComponent(id)}`),
+  createConversation: () =>
+    request<Conversation>('/api/conversations', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' }),
+  renameConversation: (id: string, title: string) =>
+    request<Conversation>(`/api/conversations/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ title }),
+    }),
+  deleteConversation: (id: string) => request<{ deleted: string }>(`/api/conversations/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  saveMessage: (id: string, m: StoredMessage) =>
+    request<StoredMessage>(`/api/conversations/${encodeURIComponent(id)}/messages`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(m),
+    }),
   chatStatus: () => get<ChatStatus>('/api/chat/status'),
   savedScenario: (id: number) => get<{ id: number; name: string; result: ScenarioResult }>(`/api/scenarios/${id}`),
   currencyExposure: () => get<CurrencyExposure>('/api/exposure/currency'),

@@ -20,6 +20,9 @@ use serde_json::{json, Value};
 
 /// Tools that save something. The chat layer will not run one in the turn that proposed it.
 pub const WRITES: [&str; 2] = ["create_decision", "mark_final_run"];
+/// Tools that drive the decision wizard in the Copilot side pane. They save nothing: the pane (and the
+/// user's own clicks) does the saving, so they are not in `WRITES`.
+pub const WIZARD: [&str; 2] = ["open_decision_wizard", "update_wizard"];
 /// Tools that read or write the decision database.
 pub const NEEDS_DB: [&str; 5] = ["create_decision", "set_judgments", "run_decision", "mark_final_run", "list_decisions"];
 
@@ -33,12 +36,52 @@ pub fn tools() -> Vec<Tool> {
         "criteria": {
             "type": "array",
             "description": "The user's own criteria, judged by pairwise comparison (for example 'Support quality').",
-            "items": { "type": "object", "properties": { "label": { "type": "string" }, "direction": { "type": "string", "enum": ["benefit", "cost"] } }, "required": ["label"] }
+            "items": { "type": "object", "properties": { "label": { "type": "string" }, "direction": { "type": "string", "enum": ["benefit", "cost"] }, "parent": { "type": "string", "description": "Label of an earlier criterion this one is a sub-criterion of." } }, "required": ["label"] }
         }
     });
     let mut create_props = draft.clone();
     create_props["confirmed"] = json!({ "type": "boolean", "description": "true only after the user has said yes to the proposal in a message of their own." });
+    let mut wizard_props = json!({
+        "name": { "type": "string", "description": "Short name of the decision." },
+        "goal": { "type": "string", "description": "What the decision is for, in one sentence." },
+        "kind": { "type": "string", "enum": ["suppliers", "models", "sites", "custom"], "description": "The resource the options come from. Use 'custom' when the options are not rows of the data, for example strategies or actions discussed in the conversation." },
+        "items": { "type": "array", "items": { "type": "string" }, "description": "Options to compare. For suppliers, models and sites: names or ids (use list_entities to find names). For 'custom': the option names as written, for example the strategies you just proposed." },
+        "metrics": { "type": "array", "items": { "type": "string" }, "description": "Measured criteria, by key. Not for 'custom'." },
+        "criteria": {
+            "type": "array",
+            "description": "The user's own criteria, judged by pairwise comparison.",
+            "items": { "type": "object", "properties": { "label": { "type": "string" }, "direction": { "type": "string", "enum": ["benefit", "cost"] }, "parent": { "type": "string", "description": "Label of an earlier criterion this one is a sub-criterion of." } }, "required": ["label"] }
+        }
+    });
+    let open_props = wizard_props.clone();
+    wizard_props["scenario_id"] = json!({ "type": "integer", "description": "The saved decision the wizard is on, needed for suggestions." });
+    wizard_props["step"] = json!({ "type": "string", "enum": ["goal", "alternatives", "criteria", "judgments", "method", "results"], "description": "Move the wizard to this step." });
+    wizard_props["suggestions"] = json!({
+        "type": "array",
+        "description": "Recommended pairwise values for the user to accept or change. Needs scenario_id. They are drafts; nothing is recorded until the user accepts.",
+        "items": {
+            "type": "object",
+            "properties": {
+                "scope": { "type": "string", "description": "'criteria' (default), a group name, or a criterion name for the options under it." },
+                "i": { "type": "string" },
+                "j": { "type": "string" },
+                "value": { "type": "number", "description": "1/9 to 9; above 1 means i beats j." },
+                "reason": { "type": "string", "description": "One short reason the user can read." }
+            },
+            "required": ["i", "j", "value"]
+        }
+    });
     vec![
+        Tool {
+            name: "open_decision_wizard",
+            description: "Open the decision wizard in a side pane next to the chat. Call it whenever the user wants to make a decision: choose, compare, rank or pick between options (suppliers, models, sites or their own). The user then goes through goal, options, criteria, pairwise judgments, method and results in the pane while you explain and advise. Pass whatever the user already said (name, goal, kind, items, metrics, criteria); everything is optional. Call it once, do not ask a list of setup questions first.",
+            input_schema: json!({ "type": "object", "properties": open_props }),
+        },
+        Tool {
+            name: "update_wizard",
+            description: "Change what the open decision wizard shows: fill in the draft (name, goal, kind, items, metrics, criteria), move to a step, or offer recommended pairwise values (suggestions, with scenario_id). The user sees the change in the pane and keeps control: suggestions are only drafts they accept or edit. Use it when the user asks you to fill something in or to recommend judgments.",
+            input_schema: json!({ "type": "object", "properties": wizard_props }),
+        },
         Tool {
             name: "propose_decision",
             description: "Draft a decision (options, criteria, method) and show it WITHOUT saving anything. Always call this first when the user wants to set up a decision, show the summary, then ask whether to create it. Method is AHP: criteria weights come from pairwise judgments the user gives afterwards.",
@@ -81,7 +124,7 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "run_decision",
-            description: "Calculate a saved decision and keep the run. Returns the ranking, criteria weights, how stable the winner is and a link to the full working. Unjudged pairs count as equal, and the result says so. A run is not final until the user confirms it.",
+            description: "Calculate a saved decision and keep the run. It can be called again any time (after new judgments or criteria) and every run is kept, so give each a short label. Returns the ranking, criteria weights, how stable the winner is and a link to the full working. Unjudged pairs count as equal, and the result says so. A run is not final until the user confirms it.",
             input_schema: json!({ "type": "object", "properties": { "scenario_id": { "type": "integer" }, "label": { "type": "string", "description": "Optional name for the run." } }, "required": ["scenario_id"] }),
         },
         Tool {
@@ -92,9 +135,17 @@ pub fn tools() -> Vec<Tool> {
     ]
 }
 
+/// True for every tool this module runs.
+pub fn handles(name: &str) -> bool {
+    name == "propose_decision" || WIZARD.contains(&name) || NEEDS_DB.contains(&name)
+}
+
 pub fn call(db: Option<&Connection>, snap: &Snapshot, md: &MarketData, name: &str, args: &Value) -> Result<ToolOutput> {
     if name == "propose_decision" {
         return propose(snap, md, args);
+    }
+    if name == "open_decision_wizard" || name == "update_wizard" {
+        return wizard(db, snap, md, name, args);
     }
     let Some(conn) = db else {
         return bad("the decision database is not available here");
@@ -236,6 +287,141 @@ fn create(conn: &Connection, snap: &Snapshot, md: &MarketData, args: &Value) -> 
     Ok(ToolOutput { summary, blocks, data: json!({ "scenario_id": id, "groups": group_data(&open) }) })
 }
 
+// ---------------------------------------------------------------- the wizard pane
+
+#[derive(Deserialize, Default)]
+struct WizardArgs {
+    scenario_id: Option<i64>,
+    step: Option<String>,
+    name: Option<String>,
+    goal: Option<String>,
+    kind: Option<String>,
+    items: Option<Vec<String>>,
+    metrics: Option<Vec<String>>,
+    criteria: Option<Vec<NewCriterion>>,
+    #[serde(default)]
+    suggestions: Vec<Suggestion>,
+}
+
+#[derive(Deserialize)]
+struct Suggestion {
+    scope: Option<String>,
+    i: String,
+    j: String,
+    value: f64,
+    reason: Option<String>,
+}
+
+/// The nearest value on the Saaty scale: a whole number from 1 to 9, or its reciprocal. A model may answer 0.33 or 4.4;
+/// the pairwise editor only offers scale values.
+pub fn saaty_snap(v: f64) -> f64 {
+    if v >= 1.0 {
+        v.round().clamp(1.0, 9.0)
+    } else {
+        1.0 / (1.0 / v).round().clamp(1.0, 9.0)
+    }
+}
+
+const STEPS: [&str; 6] = ["goal", "alternatives", "criteria", "judgments", "method", "results"];
+
+/// Open the wizard pane, or change what it shows. The result is a `pane` block the web app turns into the
+/// side pane; nothing is saved here.
+fn wizard(db: Option<&Connection>, snap: &Snapshot, md: &MarketData, name: &str, args: &Value) -> Result<ToolOutput> {
+    let a: WizardArgs = parse(args)?;
+    let mut props = serde_json::Map::new();
+    if let Some(step) = &a.step {
+        if !STEPS.contains(&step.as_str()) {
+            return bad(format!("unknown step '{step}'. Steps: {}", STEPS.join(", ")));
+        }
+        props.insert("step".into(), json!(step));
+    }
+    if let Some(n) = a.name.as_deref().filter(|n| !n.trim().is_empty()) {
+        props.insert("name".into(), json!(n.trim()));
+    }
+    if let Some(g) = a.goal.as_deref().filter(|g| !g.trim().is_empty()) {
+        props.insert("goal".into(), json!(g.trim()));
+    }
+    let kind = a.kind.as_deref().map(str::trim).filter(|k| !k.is_empty());
+    let wants_resolving = a.items.as_ref().is_some_and(|v| !v.is_empty()) || a.metrics.as_ref().is_some_and(|v| !v.is_empty());
+    if kind == Some("custom") {
+        // the user's own options (for example strategies from the conversation): nothing to look up
+        props.insert("kind".into(), json!("custom"));
+        if a.metrics.as_ref().is_some_and(|m| !m.is_empty()) {
+            return bad("custom options have no measured criteria; give criteria with a label and a direction instead, the user judges them pair by pair");
+        }
+        if let Some(items) = a.items.as_ref().filter(|v| !v.is_empty()) {
+            let labels: Vec<&str> = items.iter().map(|i| i.trim()).filter(|i| !i.is_empty()).collect();
+            props.insert("items".into(), json!(labels));
+        }
+    } else if let Some(kind) = kind {
+        let cat = dss::resources::catalogue(kind, snap, md)?;
+        props.insert("kind".into(), json!(kind));
+        if let Some(items) = a.items.as_ref().filter(|v| !v.is_empty()) {
+            let mut ids = Vec::new();
+            for w in items {
+                match cat.items.iter().find(|i| i.id == *w || i.label.eq_ignore_ascii_case(w.trim())) {
+                    Some(i) => ids.push(i.id.clone()),
+                    None => return bad(format!("no {kind} called '{w}'. Known: {}", known(cat.items.iter().map(|i| i.label.clone())))),
+                }
+            }
+            props.insert("items".into(), json!(ids));
+        }
+        if let Some(ms) = a.metrics.as_ref().filter(|v| !v.is_empty()) {
+            let mut keys = Vec::new();
+            for w in ms {
+                match cat.metrics.iter().find(|m| m.key == *w || m.label.eq_ignore_ascii_case(w.trim())) {
+                    Some(m) => keys.push(m.key.clone()),
+                    None => return bad(format!("no measure '{w}' for {kind}. Known: {}", cat.metrics.iter().map(|m| m.key.as_str()).collect::<Vec<_>>().join(", "))),
+                }
+            }
+            props.insert("metrics".into(), json!(keys));
+        }
+    } else if wants_resolving {
+        return bad("items and metrics need a kind: suppliers, models or sites for rows of the data, or custom for options of the user's own");
+    }
+    if let Some(c) = a.criteria.as_ref().filter(|c| !c.is_empty()) {
+        props.insert("criteria".into(), json!(c));
+    }
+    let mut suggested = 0;
+    if !a.suggestions.is_empty() {
+        let (Some(id), Some(conn)) = (a.scenario_id, db) else {
+            return bad("suggestions need scenario_id of a saved decision: it is in the wizard state (phase saved) or in the conversation's current decision in the system prompt");
+        };
+        let Some(sc) = store::get(conn, id)? else {
+            return bad(format!("no decision #{id}; use list_decisions to see the saved ones"));
+        };
+        let mut out = Vec::new();
+        for s in &a.suggestions {
+            if !s.value.is_finite() || !(1.0 / 9.0 - 1e-9..=9.0 + 1e-9).contains(&s.value) {
+                return bad(format!("a judgment is on the scale 1/9 to 9, not {}", s.value));
+            }
+            let scope = scope_of(&sc.spec, s.scope.as_deref().unwrap_or(CRITERIA_SCOPE))?;
+            let (i, j) = (item_of(&sc.spec, &scope, &s.i)?, item_of(&sc.spec, &scope, &s.j)?);
+            if i == j {
+                return bad("a pair needs two different items");
+            }
+            out.push(json!({ "scope": scope, "i": i, "j": j, "value": saaty_snap(s.value), "reason": s.reason.clone().unwrap_or_default() }));
+        }
+        suggested = out.len();
+        props.insert("suggestions".into(), json!(out));
+    }
+    if let Some(id) = a.scenario_id {
+        props.insert("scenario_id".into(), json!(id));
+    }
+    let opening = name == "open_decision_wizard";
+    let summary = if opening {
+        "The decision wizard is open in the side pane. The user goes through goal, options, criteria, pairwise judgments, method and results there; \
+         say in a sentence or two what it does and that you can explain any step, then stop. Do not repeat its questions in chat, and do not call propose_decision or create_decision: the user creates the decision with the pane's button."
+            .to_string()
+    } else if suggested > 0 {
+        format!("{suggested} suggested value{} shown in the pane as drafts. The user accepts or edits each; nothing is recorded until they do. Briefly say why you suggest them.", if suggested == 1 { " is" } else { "s are" })
+    } else {
+        "The pane is updated. Tell the user what changed in one sentence.".to_string()
+    };
+    let block = Block::Pane { pane: "dss_wizard".into(), action: if opening { "open" } else { "update" }.into(), props: Value::Object(props.clone()) };
+    Ok(ToolOutput { summary, blocks: vec![block], data: Value::Object(props) })
+}
+
 // ---------------------------------------------------------------- groups of pairwise judgments
 
 pub struct Group {
@@ -307,7 +493,7 @@ fn groups_table(gs: &[Group]) -> Block {
     }
 }
 
-fn group_data(gs: &[Group]) -> Value {
+pub fn group_data(gs: &[Group]) -> Value {
     json!(gs.iter().map(|g| json!({ "scope": g.scope, "title": g.title, "judged": g.judged, "total": g.total, "cr": g.cr, "consistent": g.cr <= engine_cr_limit(), "worst": g.worst })).collect::<Vec<_>>())
 }
 
@@ -730,6 +916,98 @@ mod tests {
         assert!(one.summary.contains("Next group: Main criteria") && one.summary.contains("3 pairs open"), "{}", one.summary);
         assert_eq!(one.data["next_open_pairs"].as_array().unwrap().len(), 3);
         assert!(call(Some(&conn), &snap, &md, "list_decisions", &json!({ "scenario_id": 42 })).is_err());
+    }
+
+    fn pane_of(out: &ToolOutput) -> (&str, &str, &Value) {
+        match &out.blocks[..] {
+            [Block::Pane { pane, action, props }] => (pane, action, props),
+            other => panic!("one pane block expected, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_wizard_opens_with_what_the_user_said_and_saves_nothing() {
+        let (conn, snap, md) = world();
+        let names = labels(&snap, &md, 3);
+        let out = call(Some(&conn), &snap, &md, "open_decision_wizard", &json!({ "goal": "Pick a supplier", "kind": "suppliers", "items": [names[0], names[1].to_uppercase()], "metrics": ["annual_spend"], "criteria": [{ "label": "Support quality" }] })).unwrap();
+        let (pane, action, props) = pane_of(&out);
+        assert_eq!((pane, action), ("dss_wizard", "open"));
+        let cat = resources::catalogue("suppliers", &snap, &md).unwrap();
+        assert_eq!(props["items"], json!([cat.items[0].id, cat.items[1].id]), "names become ids");
+        assert_eq!(props["metrics"], json!(["annual_spend"]));
+        assert_eq!(props["criteria"][0]["label"], "Support quality");
+        assert_eq!(count(&conn), 0);
+        assert!(out.summary.contains("side pane") && out.summary.contains("do not call propose_decision"), "{}", out.summary);
+        // it needs no database and no arguments
+        let bare = call(None, &snap, &md, "open_decision_wizard", &json!({})).unwrap();
+        assert_eq!(pane_of(&bare).2, &json!({}));
+    }
+
+    #[test]
+    fn custom_options_pass_through_for_strategies_from_the_conversation() {
+        let (_, snap, md) = world();
+        let out = call(None, &snap, &md, "open_decision_wizard", &json!({
+            "name": "Rubber +15% response", "kind": "custom",
+            "items": ["Hedge rubber forward", " Renegotiate tyre contract ", "Pass cost into price"],
+            "criteria": [{ "label": "Cost", "direction": "cost" }, { "label": "Risk", "direction": "cost" }]
+        }))
+        .unwrap();
+        let (_, _, props) = pane_of(&out);
+        assert_eq!(props["kind"], "custom");
+        assert_eq!(props["items"], json!(["Hedge rubber forward", "Renegotiate tyre contract", "Pass cost into price"]));
+        assert_eq!(props["criteria"].as_array().unwrap().len(), 2);
+        let e = call(None, &snap, &md, "open_decision_wizard", &json!({ "kind": "custom", "metrics": ["annual_spend"] })).unwrap_err().to_string();
+        assert!(e.contains("custom"), "{e}");
+    }
+
+    #[test]
+    fn the_wizard_names_what_it_could_not_resolve() {
+        let (_, snap, md) = world();
+        let e = call(None, &snap, &md, "open_decision_wizard", &json!({ "kind": "suppliers", "items": ["Nobody Ltd"] })).unwrap_err().to_string();
+        assert!(e.contains("Nobody Ltd") && e.contains("Known:"), "{e}");
+        assert!(call(None, &snap, &md, "open_decision_wizard", &json!({ "items": ["x"] })).unwrap_err().to_string().contains("kind"));
+        assert!(call(None, &snap, &md, "update_wizard", &json!({ "step": "nowhere" })).unwrap_err().to_string().contains("Steps:"));
+    }
+
+    #[test]
+    fn suggested_values_snap_to_the_saaty_scale() {
+        assert_eq!(saaty_snap(3.0), 3.0);
+        assert_eq!(saaty_snap(4.4), 4.0);
+        assert_eq!(saaty_snap(8.6), 9.0);
+        assert_eq!(saaty_snap(1.2), 1.0);
+        assert!((saaty_snap(0.33) - 1.0 / 3.0).abs() < 1e-12);
+        assert!((saaty_snap(0.5) - 0.5).abs() < 1e-12);
+        assert!((saaty_snap(1.0 / 9.0) - 1.0 / 9.0).abs() < 1e-12);
+        let (conn, snap, md) = world();
+        let id = make(&conn, &snap, &md);
+        let out = call(Some(&conn), &snap, &md, "update_wizard", &json!({ "scenario_id": id, "suggestions": [{ "i": "Annual spend", "j": "Lead time", "value": 0.33 }, { "i": "Annual spend", "j": "Support quality", "value": 4.6 }] })).unwrap();
+        let (_, _, props) = pane_of(&out);
+        assert!((props["suggestions"][0]["value"].as_f64().unwrap() - 1.0 / 3.0).abs() < 1e-12);
+        assert_eq!(props["suggestions"][1]["value"], 5.0);
+    }
+
+    #[test]
+    fn suggestions_are_drafts_resolved_to_ids_and_not_recorded() {
+        let (conn, snap, md) = world();
+        let id = make(&conn, &snap, &md);
+        let out = call(Some(&conn), &snap, &md, "update_wizard", &json!({
+            "scenario_id": id, "step": "judgments",
+            "suggestions": [{ "i": "Annual spend", "j": "Lead time", "value": 3, "reason": "budget is tight" }]
+        }))
+        .unwrap();
+        let (_, action, props) = pane_of(&out);
+        assert_eq!(action, "update");
+        assert_eq!(props["step"], "judgments");
+        assert_eq!(props["suggestions"][0]["scope"], "criteria");
+        assert_eq!(props["suggestions"][0]["i"], "annual_spend");
+        assert_eq!(props["suggestions"][0]["reason"], "budget is tight");
+        assert!(store::get(&conn, id).unwrap().unwrap().judgments.is_empty(), "nothing recorded until the user accepts");
+        let bad_value = call(Some(&conn), &snap, &md, "update_wizard", &json!({ "scenario_id": id, "suggestions": [{ "i": "Annual spend", "j": "Lead time", "value": 12 }] }));
+        assert!(bad_value.is_err());
+        let no_id = call(Some(&conn), &snap, &md, "update_wizard", &json!({ "suggestions": [{ "i": "a", "j": "b", "value": 3 }] }));
+        assert!(no_id.unwrap_err().to_string().contains("scenario_id"));
+        let moon = call(Some(&conn), &snap, &md, "update_wizard", &json!({ "scenario_id": id, "suggestions": [{ "i": "Annual spend", "j": "Moon", "value": 3 }] }));
+        assert!(moon.unwrap_err().to_string().contains("It holds:"));
     }
 
     #[test]

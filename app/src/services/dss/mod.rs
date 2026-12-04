@@ -8,7 +8,9 @@
 
 pub mod ahp;
 pub mod ai;
+pub mod drafts;
 pub mod engine;
+pub mod knowledge;
 pub mod rank;
 pub mod resources;
 pub mod service;

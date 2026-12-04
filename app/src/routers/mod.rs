@@ -32,6 +32,9 @@ pub struct AppState {
     pub kg: Arc<Kg>,
     pub db: Arc<Mutex<rusqlite::Connection>>,
     pub graphs: Arc<Vec<crate::kg::GraphStat>>,
+    /// Where the graph is rebuilt from after a model is created, edited or deleted.
+    pub ontology_dir: Arc<std::path::PathBuf>,
+    pub rules_dir: Arc<std::path::PathBuf>,
     pub llm: Arc<crate::config::LlmConfig>,
     /// `None` when login is switched off.
     pub auth: Option<Arc<crate::auth::Auth>>,
@@ -81,13 +84,18 @@ pub fn router(state: AppState) -> Router {
         .route("/api/me", get(crate::auth::me));
     let guarded = Router::new()
         .route("/api/kg/graphs", get(graphs))
-        .route("/api/models", get(models))
+        .route("/api/models", get(models).post(model_create))
+        .route("/api/models/options", get(model_options))
+        .route("/api/models/{id}", get(model_get).put(model_update).delete(model_delete))
         .route("/api/contracts", get(contracts))
         .route("/api/scenarios/run", post(run_scenario))
         .route("/api/scenarios", get(list_scenarios))
         .route("/api/scenarios/combined", get(list_combined).post(run_combined))
         .route("/api/scenarios/combined/{id}", get(get_combined))
         .route("/api/scenarios/{id}", get(get_scenario))
+        .route("/api/conversations", get(conversations).post(conversation_create))
+        .route("/api/conversations/{id}", get(conversation_get).patch(conversation_rename).delete(conversation_delete))
+        .route("/api/conversations/{id}/messages", post(conversation_message))
         .route("/api/chat", post(chat))
         .route("/api/chat/stream", post(chat_stream))
         .route("/api/chat/status", get(chat_status))
@@ -118,6 +126,8 @@ pub fn router(state: AppState) -> Router {
         .route("/api/dss/resources", get(dss_kinds))
         .route("/api/dss/resources/{kind}", get(dss_catalogue))
         .route("/api/dss/preview", post(dss_preview))
+        .route("/api/dss/drafts", get(dss_draft_find).post(dss_draft_create))
+        .route("/api/dss/drafts/{id}", get(dss_draft_get).put(dss_draft_put))
         .route("/api/dss/scenarios", get(dss_list).post(dss_create))
         .route("/api/dss/scenarios/{id}", get(dss_get).patch(dss_update).delete(dss_delete))
         .route("/api/dss/scenarios/{id}/judgments", put(dss_put_judgments).delete(dss_delete_judgment))
@@ -159,6 +169,104 @@ async fn graphs(State(s): State<AppState>) -> Json<Value> {
 async fn models(State(s): State<AppState>) -> ApiResult {
     let rows = portfolio::models(&s.kg).map_err(internal)?;
     Ok(Json(json!(rows)))
+}
+
+async fn model_options(State(s): State<AppState>) -> ApiResult {
+    Ok(Json(json!(crate::models::options(&s.kg).map_err(internal)?)))
+}
+
+async fn model_get(State(s): State<AppState>, Path(id): Path<String>) -> ApiResult {
+    let conn = db(&s)?;
+    match crate::models::get(&conn, &id).map_err(internal)? {
+        Some(m) => Ok(Json(json!(m))),
+        None => Err((StatusCode::NOT_FOUND, format!("no model {id}"))),
+    }
+}
+
+/// Make the graph, and so every report and the chat, see what the model tables now say.
+fn rebuild_graph(s: &AppState, conn: &mut rusqlite::Connection) -> Result<(), (StatusCode, String)> {
+    s.kg.rebuild(&s.ontology_dir, &s.rules_dir, conn).map_err(|e| internal(format!("{e:#}")))?;
+    crate::seed::refresh_budget_actuals(&s.kg, conn).map_err(|e| internal(format!("{e:#}")))
+}
+
+async fn model_create(State(s): State<AppState>, Json(input): Json<crate::models::ModelDoc>) -> Result<(StatusCode, Json<Value>), (StatusCode, String)> {
+    let mut conn = db(&s)?;
+    let created = crate::models::create(&mut conn, &s.kg, &input).map_err(fail)?;
+    rebuild_graph(&s, &mut conn)?;
+    Ok((StatusCode::CREATED, Json(json!(created))))
+}
+
+async fn model_update(State(s): State<AppState>, Path(id): Path<String>, Json(input): Json<crate::models::ModelDoc>) -> ApiResult {
+    let mut conn = db(&s)?;
+    let Some(updated) = crate::models::update(&mut conn, &s.kg, &id, &input).map_err(fail)? else {
+        return Err((StatusCode::NOT_FOUND, format!("no model {id}")));
+    };
+    rebuild_graph(&s, &mut conn)?;
+    Ok(Json(json!(updated)))
+}
+
+async fn model_delete(State(s): State<AppState>, Path(id): Path<String>) -> ApiResult {
+    let mut conn = db(&s)?;
+    if !crate::models::delete(&mut conn, &id).map_err(fail)? {
+        return Err((StatusCode::NOT_FOUND, format!("no model {id}")));
+    }
+    rebuild_graph(&s, &mut conn)?;
+    Ok(Json(json!({ "deleted": id })))
+}
+
+#[derive(Deserialize)]
+struct ConversationQuery {
+    #[serde(default)]
+    q: String,
+}
+
+#[derive(Deserialize, Default)]
+struct ConversationInput {
+    title: Option<String>,
+}
+
+async fn conversations(State(s): State<AppState>, Query(q): Query<ConversationQuery>) -> ApiResult {
+    let conn = db(&s)?;
+    Ok(Json(json!(crate::chat_history::list(&conn, &q.q).map_err(fail)?)))
+}
+
+async fn conversation_create(State(s): State<AppState>, body: Option<Json<ConversationInput>>) -> Result<(StatusCode, Json<Value>), (StatusCode, String)> {
+    let conn = db(&s)?;
+    let title = body.and_then(|Json(b)| b.title);
+    let created = crate::chat_history::create(&conn, title.as_deref()).map_err(fail)?;
+    Ok((StatusCode::CREATED, Json(json!(created))))
+}
+
+async fn conversation_get(State(s): State<AppState>, Path(id): Path<String>) -> ApiResult {
+    let conn = db(&s)?;
+    let Some(doc) = crate::chat_history::get(&conn, &id).map_err(fail)? else {
+        return Err((StatusCode::NOT_FOUND, format!("no conversation {id}")));
+    };
+    Ok(Json(json!(doc)))
+}
+
+async fn conversation_rename(State(s): State<AppState>, Path(id): Path<String>, Json(input): Json<ConversationInput>) -> ApiResult {
+    let conn = db(&s)?;
+    let Some(c) = crate::chat_history::rename(&conn, &id, input.title.as_deref().unwrap_or("")).map_err(fail)? else {
+        return Err((StatusCode::NOT_FOUND, format!("no conversation {id}")));
+    };
+    Ok(Json(json!(c)))
+}
+
+async fn conversation_delete(State(s): State<AppState>, Path(id): Path<String>) -> ApiResult {
+    let conn = db(&s)?;
+    if !crate::chat_history::delete(&conn, &id).map_err(fail)? {
+        return Err((StatusCode::NOT_FOUND, format!("no conversation {id}")));
+    }
+    Ok(Json(json!({ "deleted": id })))
+}
+
+async fn conversation_message(State(s): State<AppState>, Path(id): Path<String>, Json(m): Json<crate::chat_history::Message>) -> Result<(StatusCode, Json<Value>), (StatusCode, String)> {
+    let mut conn = db(&s)?;
+    let Some(saved) = crate::chat_history::append(&mut conn, &id, &m).map_err(fail)? else {
+        return Err((StatusCode::NOT_FOUND, format!("no conversation {id}")));
+    };
+    Ok((StatusCode::CREATED, Json(json!(saved))))
 }
 
 async fn contracts(State(s): State<AppState>) -> ApiResult {
@@ -322,19 +430,48 @@ async fn dashboard(State(s): State<AppState>) -> ApiResult {
     Ok(Json(json!(questions::dashboard(&snap, &today()).map_err(fail)?)))
 }
 
+/// The reply as JSON with the running summary added: the earlier summary compacted together with this exchange.
+/// `use_model` is false for a keyword-planner reply, which gets the rule summary without another model call.
+async fn reply_json(s: &AppState, req: &ChatRequest, reply: &chat::Reply, use_model: bool) -> Value {
+    reply_json_with(s, req, reply, use_model, false).await
+}
+
+/// Like `reply_json`; `degraded` marks an answer from the keyword planner because the model call failed, so the web
+/// app can offer to try the model again.
+async fn reply_json_with(s: &AppState, req: &ChatRequest, reply: &chat::Reply, use_model: bool, degraded: bool) -> Value {
+    let previous = req.summary.as_deref().unwrap_or("");
+    let backend = if use_model { s.backend.as_deref() } else { None };
+    let summary = llm::summarize(backend, &s.llm.model, previous, &req.message, &reply.text).await;
+    let mut v = json!(reply);
+    v["summary"] = json!(summary);
+    if degraded {
+        v["degraded"] = json!(true);
+    }
+    v
+}
+
+/// The decision the conversation is working on (its draft, or the decision that became), described for the prompt.
+fn decision_context(s: &AppState, req: &ChatRequest, snap: &Snapshot, md: &MarketData) -> Option<String> {
+    let conv = req.conversation_id.as_deref()?;
+    let conn = s.db.lock().ok()?;
+    chat::conversation_decision(&conn, snap, md, conv)
+}
+
 async fn chat(State(s): State<AppState>, Json(req): Json<ChatRequest>) -> ApiResult {
     let (snap, md, sd) = sales_ctx(&s).map_err(fail)?;
     if let Some(backend) = &s.backend {
-        let cx = llm::Ctx { kg: &s.kg, snap: &snap, md: &md, sd: &sd, db: Some(&s.db) };
+        let decision = decision_context(&s, &req, &snap, &md);
+        let cx = llm::Ctx { kg: &s.kg, snap: &snap, md: &md, sd: &sd, db: Some(&s.db), pane: req.context.as_ref(), decision: decision.as_deref(), summary: req.summary.as_deref() };
         match llm::answer(backend, &s.llm, &cx, &req.message, &req.history, &today()).await {
-            Ok(reply) => return Ok(Json(json!(reply))),
+            Ok(reply) => return Ok(Json(reply_json(&s, &req, &reply, true).await)),
             Err(e) => tracing::warn!(error = %format!("{e:#}"), "model call failed, using the rule planner"),
         }
         let mut reply = chat::plan(&s.kg, &snap, &md, &sd, &req.message, &today()).map_err(fail)?;
         reply.text = format!("The language model could not be reached, so this answer comes from keyword matching. {}", reply.text);
-        return Ok(Json(json!(reply)));
+        return Ok(Json(reply_json_with(&s, &req, &reply, false, true).await));
     }
-    Ok(Json(json!(chat::plan(&s.kg, &snap, &md, &sd, &req.message, &today()).map_err(fail)?)))
+    let reply = chat::plan(&s.kg, &snap, &md, &sd, &req.message, &today()).map_err(fail)?;
+    Ok(Json(reply_json(&s, &req, &reply, false).await))
 }
 
 /// The chat as Server-Sent Events: `text` pieces as the model writes them, `tool` and `blocks` while tools
@@ -360,7 +497,8 @@ async fn run_chat_stream(s: &AppState, req: &ChatRequest, tx: &tokio::sync::mpsc
     let today = today();
     let mut note = None;
     if let Some(backend) = &s.backend {
-        let cx = llm::Ctx { kg: &s.kg, snap: &snap, md: &md, sd: &sd, db: Some(&s.db) };
+        let decision = decision_context(s, req, &snap, &md);
+        let cx = llm::Ctx { kg: &s.kg, snap: &snap, md: &md, sd: &sd, db: Some(&s.db), pane: req.context.as_ref(), decision: decision.as_deref(), summary: req.summary.as_deref() };
         let mut emit = |ev: llm::Event| {
             let v = match ev {
                 llm::Event::Text(delta) => json!({ "type": "text", "delta": delta }),
@@ -371,7 +509,7 @@ async fn run_chat_stream(s: &AppState, req: &ChatRequest, tx: &tokio::sync::mpsc
         };
         match llm::answer_stream(backend, &s.llm, &cx, &req.message, &req.history, &today, &mut emit).await {
             Ok(reply) => {
-                let _ = tx.send(json!({ "type": "done", "reply": reply }));
+                let _ = tx.send(json!({ "type": "done", "reply": reply_json(s, req, &reply, true).await }));
                 return Ok(());
             }
             Err(e) => {
@@ -385,7 +523,7 @@ async fn run_chat_stream(s: &AppState, req: &ChatRequest, tx: &tokio::sync::mpsc
     if let Some(n) = note {
         reply.text = format!("{n}{}", reply.text);
     }
-    let _ = tx.send(json!({ "type": "done", "reply": reply }));
+    let _ = tx.send(json!({ "type": "done", "reply": reply_json_with(s, req, &reply, false, note.is_some()).await }));
     Ok(())
 }
 
@@ -593,6 +731,46 @@ fn not_found(what: &str, id: i64) -> (StatusCode, String) {
 
 fn db(s: &AppState) -> Result<std::sync::MutexGuard<'_, rusqlite::Connection>, (StatusCode, String)> {
     s.db.lock().map_err(internal)
+}
+
+#[derive(Deserialize)]
+struct DraftQuery {
+    conversation_id: String,
+}
+
+#[derive(Deserialize)]
+struct DraftCreate {
+    conversation_id: Option<String>,
+    #[serde(default)]
+    data: Option<Value>,
+}
+
+#[derive(Deserialize)]
+struct DraftPut {
+    data: Option<Value>,
+    scenario_id: Option<i64>,
+}
+
+/// The draft a conversation is working on, or null.
+async fn dss_draft_find(State(s): State<AppState>, Query(q): Query<DraftQuery>) -> ApiResult {
+    let conn = db(&s)?;
+    Ok(Json(json!(dss::drafts::for_conversation(&conn, &q.conversation_id).map_err(fail)?)))
+}
+
+async fn dss_draft_create(State(s): State<AppState>, Json(req): Json<DraftCreate>) -> Result<(StatusCode, Json<Value>), (StatusCode, String)> {
+    let conn = db(&s)?;
+    let d = dss::drafts::create(&conn, req.conversation_id.as_deref(), &req.data.unwrap_or_else(|| json!({}))).map_err(fail)?;
+    Ok((StatusCode::CREATED, Json(json!(d))))
+}
+
+async fn dss_draft_get(State(s): State<AppState>, Path(id): Path<i64>) -> ApiResult {
+    let conn = db(&s)?;
+    Ok(Json(json!(dss::drafts::get(&conn, id).map_err(fail)?.ok_or_else(|| not_found("draft", id))?)))
+}
+
+async fn dss_draft_put(State(s): State<AppState>, Path(id): Path<i64>, Json(req): Json<DraftPut>) -> ApiResult {
+    let conn = db(&s)?;
+    Ok(Json(json!(dss::drafts::put(&conn, id, req.data.as_ref(), req.scenario_id).map_err(fail)?.ok_or_else(|| not_found("draft", id))?)))
 }
 
 async fn dss_kinds() -> ApiResult {
