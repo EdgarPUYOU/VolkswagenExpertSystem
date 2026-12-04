@@ -1,4 +1,4 @@
-import { IconPlus, IconSparkles, IconTrash, IconX } from '@tabler/icons-react'
+import { IconSparkles, IconTrash } from '@tabler/icons-react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useState } from 'react'
 import { Link, useNavigate } from 'react-router'
@@ -10,50 +10,9 @@ import { Input } from '@/components/ui/input'
 import { Select } from '@/components/ui/select'
 import { Textarea } from '@/components/ui/textarea'
 import { dss, slug, type Alternative, type DssSpec } from '@/lib/dss'
+import { OwnCriteria, parentsFirst, type OwnCriterion } from './OwnCriteria'
 
 const MANUAL = 'custom'
-
-type OwnCriterion = { label: string; direction: 'benefit' | 'cost' }
-
-/** Criteria the user defines: name and direction per row, add and remove. Judged by pairwise comparison later. */
-function OwnCriteria({ rows, onChange }: { rows: OwnCriterion[]; onChange: (r: OwnCriterion[]) => void }) {
-  const set = (i: number, patch: Partial<OwnCriterion>) => onChange(rows.map((r, k) => (k === i ? { ...r, ...patch } : r)))
-  const add = () => onChange([...rows, { label: '', direction: 'benefit' }])
-  return (
-    <fieldset className="space-y-2">
-      <legend className="mb-1 text-sm font-medium">
-        Your own criteria <span className="text-muted-foreground text-xs font-normal">(judged by pairwise comparison)</span>
-      </legend>
-      {rows.length === 0 && <p className="text-muted-foreground text-xs">None yet. Add criteria that are not in the data, such as vendor trust or strategic fit.</p>}
-      {rows.map((r, i) => (
-        <div key={i} className="flex items-center gap-2">
-          <Input
-            aria-label={`Criterion ${i + 1} name`}
-            value={r.label}
-            placeholder="Criterion name"
-            onChange={(e) => set(i, { label: e.target.value })}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' && i === rows.length - 1 && r.label.trim()) {
-                e.preventDefault()
-                add()
-              }
-            }}
-          />
-          <Select aria-label={`Criterion ${i + 1} direction`} className="w-60 shrink-0" value={r.direction} onChange={(e) => set(i, { direction: e.target.value as OwnCriterion['direction'] })}>
-            <option value="benefit">Benefit (higher is better)</option>
-            <option value="cost">Cost (lower is better)</option>
-          </Select>
-          <Button type="button" variant="ghost" size="sm" aria-label={`Remove criterion ${i + 1}`} onClick={() => onChange(rows.filter((_, k) => k !== i))}>
-            <IconX />
-          </Button>
-        </div>
-      ))}
-      <Button type="button" variant="outline" size="sm" onClick={add}>
-        <IconPlus /> Add criterion
-      </Button>
-    </fieldset>
-  )
-}
 
 export default function DssList() {
   const qc = useQueryClient()
@@ -144,7 +103,7 @@ function NewDecision() {
     },
   })
 
-  const ownNamed = own.map((c) => ({ ...c, label: c.label.trim() })).filter((c) => c.label)
+  const ownNamed = parentsFirst(own)
 
   const create = useMutation({
     mutationFn: () => {

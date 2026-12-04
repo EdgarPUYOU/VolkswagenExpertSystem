@@ -14,7 +14,27 @@ interface Streaming {
 
 const GREETING = 'Ask me about cost, margin, contracts or suppliers. I run the same analyses as the pages and show the numbers here.'
 
-export function ChatPane({ conversationId, onCreated }: { conversationId?: string; onCreated: (id: string) => void }) {
+type PaneBlock = Extract<ChatBlock, { type: 'pane' }>
+
+/** Tools that change a saved decision: the open wizard pane must reload it afterwards. */
+const DSS_TOOLS = ['create_decision', 'set_judgments', 'run_decision', 'mark_final_run']
+
+export function ChatPane({
+  conversationId,
+  onCreated,
+  onPane,
+  context,
+  askRef,
+}: {
+  conversationId?: string
+  onCreated: (id: string) => void
+  /** A tool asked for a side pane (or the user pressed the chip that reopens it). */
+  onPane?: (block: PaneBlock) => void
+  /** What the open pane shows, sent with each question so the model can explain it. */
+  context?: Record<string, unknown> | null
+  /** Lets the pane send a question as if the user typed it. */
+  askRef?: { current: ((text: string) => void) | null }
+}) {
   const qc = useQueryClient()
   const [messages, setMessages] = useState<StoredMessage[]>([])
   const [loading, setLoading] = useState(!!conversationId)
@@ -23,6 +43,12 @@ export function ChatPane({ conversationId, onCreated }: { conversationId?: strin
   const [busy, setBusy] = useState(false)
   const [stream, setStream] = useState<Streaming | null>(null)
   const abortRef = useRef<AbortController | null>(null)
+  // the running summary of this conversation: what the last answer came back with
+  const summaryRef = useRef('')
+  const contextRef = useRef(context)
+  useEffect(() => {
+    contextRef.current = context
+  }, [context])
   // the conversation this pane just created: its route change must not reload (and wipe) the live stream
   const ownedRef = useRef<string | undefined>(undefined)
   const endRef = useRef<HTMLDivElement>(null)
@@ -35,6 +61,7 @@ export function ChatPane({ conversationId, onCreated }: { conversationId?: strin
     setBusy(false)
     setStream(null)
     setLoadError(false)
+    summaryRef.current = ''
     if (!conversationId) {
       setMessages([])
       setLoading(false)
@@ -44,7 +71,11 @@ export function ChatPane({ conversationId, onCreated }: { conversationId?: strin
     setLoading(true)
     api
       .conversation(conversationId)
-      .then((d) => !cancelled && setMessages(d.messages))
+      .then((d) => {
+        if (cancelled) return
+        setMessages(d.messages)
+        summaryRef.current = [...d.messages].reverse().find((m) => m.summary)?.summary ?? ''
+      })
       .catch(() => !cancelled && (setMessages([]), setLoadError(true)))
       .finally(() => !cancelled && setLoading(false))
     return () => {
@@ -91,7 +122,7 @@ export function ChatPane({ conversationId, onCreated }: { conversationId?: strin
     if (id) await persist(id, userMsg)
     void qc.invalidateQueries({ queryKey: ['conversations'] })
 
-    const acc: { text: string; blocks: ChatBlock[]; final: StoredMessage | null } = { text: '', blocks: [], final: null }
+    const acc: { text: string; blocks: ChatBlock[]; final: StoredMessage | null; paned: boolean } = { text: '', blocks: [], final: null, paned: false }
     const onEvent = (ev: ChatStreamEvent) => {
       if (ctrl.signal.aborted) return
       switch (ev.type) {
@@ -104,6 +135,11 @@ export function ChatPane({ conversationId, onCreated }: { conversationId?: strin
           break
         case 'blocks':
           acc.blocks = [...acc.blocks, ...ev.blocks]
+          for (const b of ev.blocks) {
+            if (b.type !== 'pane') continue
+            acc.paned = true
+            onPane?.(b)
+          }
           setStream((s) => ({ text: s?.text ?? '', blocks: [...(s?.blocks ?? []), ...ev.blocks] }))
           break
         case 'reset':
@@ -112,7 +148,9 @@ export function ChatPane({ conversationId, onCreated }: { conversationId?: strin
           setStream({ text: '', blocks: [] })
           break
         case 'done':
-          acc.final = { role: 'assistant', text: ev.reply.text, blocks: ev.reply.blocks, tool_calls: ev.reply.tool_calls }
+          acc.final = { role: 'assistant', text: ev.reply.text, blocks: ev.reply.blocks, tool_calls: ev.reply.tool_calls, summary: ev.reply.summary ?? null }
+          // the rule planner (and a model failure that falls back to it) sends its blocks only here, not as events
+          if (!acc.paned) for (const b of ev.reply.blocks) if (b.type === 'pane') onPane?.(b)
           break
         case 'error':
           acc.final = { role: 'assistant', text: ev.message, error: true }
@@ -121,7 +159,7 @@ export function ChatPane({ conversationId, onCreated }: { conversationId?: strin
     }
     let reply: StoredMessage | null = null
     try {
-      await streamChat(message, history, onEvent, ctrl.signal)
+      await streamChat(message, history, onEvent, ctrl.signal, { context: contextRef.current, conversationId: id, summary: summaryRef.current || undefined })
       reply =
         acc.final ??
         (acc.text || acc.blocks.length > 0
@@ -138,6 +176,8 @@ export function ChatPane({ conversationId, onCreated }: { conversationId?: strin
     if (abortRef.current === ctrl) {
       if (reply) {
         const r = reply
+        if (r.summary) summaryRef.current = r.summary
+        if (r.tool_calls?.some((c) => DSS_TOOLS.includes(c.name))) void qc.invalidateQueries({ queryKey: ['dss'] })
         setMessages((m) => [...m, r])
         if (id) await persist(id, r)
         void qc.invalidateQueries({ queryKey: ['conversations'] })
@@ -147,6 +187,10 @@ export function ChatPane({ conversationId, onCreated }: { conversationId?: strin
       setBusy(false)
     }
   }
+
+  useEffect(() => {
+    if (askRef) askRef.current = (text) => void send(text)
+  })
 
   const stop = () => abortRef.current?.abort()
 
@@ -192,7 +236,7 @@ export function ChatPane({ conversationId, onCreated }: { conversationId?: strin
             ) : (
               <div key={i} className="bg-card space-y-2 rounded-2xl border border-foreground/25 px-4 py-3 text-sm shadow-sm">
                 {m.error ? <p className="text-destructive whitespace-pre-wrap">{m.text}</p> : <Markdown>{m.text}</Markdown>}
-                {m.blocks?.map((b, j) => <BlockView key={j} block={b} />)}
+                {m.blocks?.map((b, j) => <BlockView key={j} block={b} onPane={onPane} />)}
                 {m.tool_calls && m.tool_calls.length > 0 && (
                   <details className="text-muted-foreground text-xs">
                     <summary className="cursor-pointer">How this was answered</summary>
@@ -213,7 +257,7 @@ export function ChatPane({ conversationId, onCreated }: { conversationId?: strin
                     <span aria-hidden className="bg-foreground/50 inline-block h-3.5 w-1.5 animate-pulse align-text-bottom" />
                   </>
                 )}
-                {stream.blocks.map((b, j) => <BlockView key={j} block={b} />)}
+                {stream.blocks.map((b, j) => <BlockView key={j} block={b} onPane={onPane} />)}
                 {stream.tool && <div className="text-muted-foreground text-xs">Running {stream.tool}…</div>}
               </div>
             ) : (
