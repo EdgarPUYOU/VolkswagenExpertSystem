@@ -395,7 +395,7 @@ fn base_tools() -> Vec<Tool> {
         },
         Tool {
             name: "list_entities",
-            description: "List the names the other tools accept: models, suppliers, commodity indices or currencies.",
+            description: "List the names the other tools accept: models, suppliers, commodity indices, currencies, markets or competitors. The model list changes when users add, edit or delete models, so call it for the current models and their count.",
             input_schema: json!({
                 "type": "object",
                 "properties": { "kind": { "type": "string", "enum": ["models", "suppliers", "indices", "currencies", "markets", "competitors"] } },
