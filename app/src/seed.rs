@@ -6,7 +6,7 @@
 //! at a chosen contribution margin at the latest month, which makes margin questions meaningful.
 
 use crate::kg::Kg;
-use crate::services::finance::{short, Shocks, Snapshot, NS};
+use crate::services::finance::{Shocks, Snapshot, NS};
 use anyhow::{ensure, Context, Result};
 use rusqlite::{params, Connection};
 use std::collections::HashMap;
@@ -32,12 +32,8 @@ const FX: &[(&str, Anchors, f64)] = &[
     ("USD", &[(0, 1.09), (12, 1.04), (28, 1.12), (34, 1.15)], 0.003),
 ];
 
-/// Target contribution margin per model at the latest month, before any shock.
-const TARGET_MARGIN: &[(&str, f64)] = &[
-    ("Golf", 0.172), ("Passat", 0.168), ("Octavia", 0.170), ("ID4", 0.153), ("Enyaq", 0.152),
-    ("A4", 0.210), ("Q5", 0.225), ("e-tron", 0.154), ("911", 0.310), ("Cayenne", 0.270),
-    ("Taycan", 0.165), ("Huracan", 0.360), ("Urus", 0.330), ("RSeries", 0.155), ("TGX", 0.152),
-];
+/// Target contribution margin per model comes from `model_facts.target_margin`; models without one get this.
+const DEFAULT_TARGET_MARGIN: f64 = 0.15;
 
 /// How non-material cost per vehicle splits over cost elements.
 const OVERHEAD_SPLIT: &[(&str, f64)] =
@@ -47,7 +43,7 @@ const BUDGET_YEAR: i32 = 2027;
 const ACTUAL_QUARTERS: &[(&str, &str)] = &[("2026-Q1", "2026-02"), ("2026-Q2", "2026-05"), ("2026-Q3", "2026-08")];
 
 /// Relative weight of each market when a model's planned units are split over the markets it is sold in.
-const MARKET_WEIGHT: &[(&str, f64)] =
+pub const MARKET_WEIGHT: &[(&str, f64)] =
     &[("Market_Germany", 0.38), ("Market_CzechRepublic", 0.12), ("Market_France", 0.20), ("Market_Sweden", 0.10), ("Market_USA", 0.20)];
 
 /// Competitor list prices in EUR (illustrative).
@@ -62,8 +58,7 @@ const CAMPAIGNS: &[(&str, f64, f64)] = &[
     ("Campaign_Taycan_TestDrive", 6e6, 1500.0), ("Campaign_Q5_Winter", 9e6, 5000.0), ("Campaign_Octavia_Fleet", 11e6, 7000.0),
 ];
 
-/// Annual capacity as a multiple of planned production. Models not listed get `DEFAULT_CAPACITY_FACTOR`.
-const CAPACITY_FACTOR: &[(&str, f64)] = &[("ID4", 1.0), ("Enyaq", 1.03), ("Taycan", 1.0), ("e-tron", 1.01), ("Golf", 1.12), ("Octavia", 1.15), ("Q5", 1.08)];
+/// Annual capacity as a multiple of planned production comes from `model_facts.capacity_factor`; models without one get this.
 const DEFAULT_CAPACITY_FACTOR: f64 = 1.1;
 
 /// (product, term months, rate, funding cost, default loss, residual, residual risk, subvention, down payment), all percent.
@@ -119,6 +114,72 @@ pub struct SeedStats {
     pub actual_rows: usize,
 }
 
+type PcRow = (String, String, String, f64);
+
+/// Budget (next year, contract base prices) and actuals (this year so far, effective prices) per profit center.
+fn budget_and_actuals(snap: &Snapshot, overhead: &HashMap<String, f64>) -> Result<(Vec<PcRow>, Vec<PcRow>)> {
+    let none = Shocks::default();
+    let pcs: std::collections::BTreeSet<String> = snap.models.iter().map(|m| m.pc_iri.clone()).collect();
+    let mut budget: Vec<PcRow> = Vec::new();
+    let mut actuals: Vec<PcRow> = Vec::new();
+    for q in 1..=4 {
+        let period = format!("{BUDGET_YEAR}-Q{q}");
+        for pc in &pcs {
+            let (mut material, mut other) = (0.0, 0.0);
+            for m in snap.models.iter().filter(|m| &m.pc_iri == pc) {
+                let base: f64 = snap
+                    .model_components
+                    .get(&m.iri)
+                    .map(|cs| cs.iter().filter_map(|c| snap.contract_for(c)).map(|c| c.base_price).sum())
+                    .unwrap_or(0.0);
+                material += base * m.planned / 4.0;
+                other += overhead.get(&m.iri).copied().unwrap_or(0.0) * m.planned / 4.0;
+            }
+            budget.push((pc.clone(), period.clone(), format!("{NS}CE_DirectMaterial"), material));
+            for (el, share) in OVERHEAD_SPLIT {
+                budget.push((pc.clone(), period.clone(), format!("{NS}{el}"), other * share));
+            }
+        }
+    }
+    for (period, month) in ACTUAL_QUARTERS {
+        for pc in &pcs {
+            let (mut material, mut other) = (0.0, 0.0);
+            for m in snap.models.iter().filter(|m| &m.pc_iri == pc) {
+                material += snap.material_cost(m, month, &none)? * m.planned / 4.0;
+                other += overhead.get(&m.iri).copied().unwrap_or(0.0) * m.planned / 4.0;
+            }
+            actuals.push((pc.clone(), period.to_string(), format!("{NS}CE_DirectMaterial"), material));
+            for (el, share) in OVERHEAD_SPLIT {
+                let mut rng = Lcg::new(&format!("{pc}{period}{el}"));
+                actuals.push((pc.clone(), period.to_string(), format!("{NS}{el}"), other * share * (1.0 + 0.03 * rng.next())));
+            }
+        }
+    }
+    Ok((budget, actuals))
+}
+
+/// Recompute the profit-center budget and actuals from the models as they are now. Called after a model is
+/// created, edited or deleted, once the graph is rebuilt, so the budget pages follow the portfolio.
+/// Does nothing before the finance tables are seeded.
+pub fn refresh_budget_actuals(kg: &Kg, conn: &mut Connection) -> Result<()> {
+    let snap = Snapshot::load(kg, conn)?;
+    if snap.asof.is_empty() {
+        return Ok(());
+    }
+    let (budget, actuals) = budget_and_actuals(&snap, &snap.overhead)?;
+    let tx = conn.transaction()?;
+    tx.execute("DELETE FROM budget", [])?;
+    tx.execute("DELETE FROM actuals", [])?;
+    for (pc, period, el, v) in &budget {
+        tx.execute("INSERT INTO budget (profit_center_iri, period, cost_element_iri, amount_eur) VALUES (?1, ?2, ?3, ?4)", params![pc, period, el, v])?;
+    }
+    for (pc, period, el, v) in &actuals {
+        tx.execute("INSERT INTO actuals (profit_center_iri, period, cost_element_iri, amount_eur) VALUES (?1, ?2, ?3, ?4)", params![pc, period, el, v])?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 pub fn seed(kg: &Kg, conn: &mut Connection) -> Result<SeedStats> {
     let mut index_values = HashMap::new();
     for (name, anchors, wobble) in INDICES {
@@ -138,14 +199,32 @@ pub fn seed(kg: &Kg, conn: &mut Connection) -> Result<SeedStats> {
     let snap = Snapshot::load(kg, conn)?.with_series(index_values.clone(), fx.clone());
     let asof = snap.asof.clone();
     let none = Shocks::default();
-    let targets: HashMap<&str, f64> = TARGET_MARGIN.iter().copied().collect();
+    // per-model seed inputs live in model_facts (target margin, capacity factor); a model without a target keeps
+    // the non-material cost it already has (set in the UI), or gets the default target
+    let mut inputs: HashMap<String, (Option<f64>, Option<f64>)> = HashMap::new();
+    {
+        let mut stmt = conn.prepare("SELECT model_iri, target_margin, capacity_factor FROM model_facts")?;
+        for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<f64>>(1)?, r.get::<_, Option<f64>>(2)?)))? {
+            let (iri, t, c) = row?;
+            inputs.insert(iri, (t, c));
+        }
+    }
+    let kept: HashMap<String, f64> = {
+        let mut stmt = conn.prepare("SELECT model_iri, SUM(eur_per_unit) FROM model_cost GROUP BY model_iri")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?)))?;
+        rows.collect::<Result<_, _>>()?
+    };
 
     // overhead per vehicle: solve for the target margin at the latest month
     let mut model_cost: Vec<(String, String, f64)> = Vec::new();
     let mut overhead: HashMap<String, f64> = HashMap::new();
     for m in &snap.models {
-        let target = *targets.get(short(&m.iri).as_str()).with_context(|| format!("no target margin for {}", m.label))?;
-        let oh = m.price * (1.0 - target) - snap.material_cost(m, &asof, &none)?;
+        let target = inputs.get(&m.iri).and_then(|i| i.0);
+        let oh = match (target, kept.get(&m.iri)) {
+            (Some(t), _) => m.price * (1.0 - t) - snap.material_cost(m, &asof, &none)?,
+            (None, Some(&keep)) => keep,
+            (None, None) => (m.price * (1.0 - DEFAULT_TARGET_MARGIN) - snap.material_cost(m, &asof, &none)?).max(m.price * 0.05),
+        };
         ensure!(oh > 0.0, "model {} has material cost above its target cost", m.label);
         overhead.insert(m.iri.clone(), oh);
         for (el, share) in OVERHEAD_SPLIT {
@@ -153,42 +232,7 @@ pub fn seed(kg: &Kg, conn: &mut Connection) -> Result<SeedStats> {
         }
     }
 
-    // budget (next year, contract base prices) and actuals (this year so far, effective prices)
-    let mut budget: Vec<(String, String, String, f64)> = Vec::new();
-    let mut actuals: Vec<(String, String, String, f64)> = Vec::new();
-    for q in 1..=4 {
-        let period = format!("{BUDGET_YEAR}-Q{q}");
-        for pc in snap.models.iter().map(|m| m.pc_iri.clone()).collect::<std::collections::BTreeSet<_>>() {
-            let (mut material, mut other) = (0.0, 0.0);
-            for m in snap.models.iter().filter(|m| m.pc_iri == pc) {
-                let base: f64 = snap
-                    .model_components
-                    .get(&m.iri)
-                    .map(|cs| cs.iter().filter_map(|c| snap.contract_for(c)).map(|c| c.base_price).sum())
-                    .unwrap_or(0.0);
-                material += base * m.planned / 4.0;
-                other += overhead[&m.iri] * m.planned / 4.0;
-            }
-            budget.push((pc.clone(), period.clone(), format!("{NS}CE_DirectMaterial"), material));
-            for (el, share) in OVERHEAD_SPLIT {
-                budget.push((pc.clone(), period.clone(), format!("{NS}{el}"), other * share));
-            }
-        }
-    }
-    for (period, month) in ACTUAL_QUARTERS {
-        for pc in snap.models.iter().map(|m| m.pc_iri.clone()).collect::<std::collections::BTreeSet<_>>() {
-            let (mut material, mut other) = (0.0, 0.0);
-            for m in snap.models.iter().filter(|m| m.pc_iri == pc) {
-                material += snap.material_cost(m, month, &none)? * m.planned / 4.0;
-                other += overhead[&m.iri] * m.planned / 4.0;
-            }
-            actuals.push((pc.clone(), period.to_string(), format!("{NS}CE_DirectMaterial"), material));
-            for (el, share) in OVERHEAD_SPLIT {
-                let mut rng = Lcg::new(&format!("{pc}{period}{el}"));
-                actuals.push((pc.clone(), period.to_string(), format!("{NS}{el}"), other * share * (1.0 + 0.03 * rng.next())));
-            }
-        }
-    }
+    let (budget, actuals) = budget_and_actuals(&snap, &overhead)?;
 
     // planned units per model and market: the model's planned production split over the markets the KG says it is sold in
     let mut sold: HashMap<String, Vec<String>> = HashMap::new();
@@ -234,7 +278,7 @@ pub fn seed(kg: &Kg, conn: &mut Connection) -> Result<SeedStats> {
         tx.execute("INSERT INTO campaign_spend (campaign_iri, spend_eur, expected_incremental_units) VALUES (?1, ?2, ?3)", params![format!("{NS}{name}"), spend, units])?;
     }
     for m in &snap.models {
-        let factor = CAPACITY_FACTOR.iter().find(|(n, _)| *n == short(&m.iri)).map_or(DEFAULT_CAPACITY_FACTOR, |(_, f)| *f);
+        let factor = inputs.get(&m.iri).and_then(|i| i.1).unwrap_or(DEFAULT_CAPACITY_FACTOR);
         tx.execute("INSERT INTO model_capacity (model_iri, annual_capacity) VALUES (?1, ?2)", params![m.iri, (m.planned * factor).round()])?;
     }
     for (name, term, rate, funding, default, residual, residual_risk, subvention, down) in FINANCING {

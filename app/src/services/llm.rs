@@ -179,8 +179,8 @@ impl StreamAcc {
 pub fn system_prompt(today: &str) -> String {
     format!(
         "You are the analyst assistant of a car-group finance, procurement, strategy and sales tool. Today is {today}.\n\
-         What the tools cover (synthetic data of one car group): 15 models (A4, Q5, e-tron, Huracan, Urus, TGX, 911, Cayenne, Taycan, \
-         RSeries, Enyaq, Octavia, Golf, ID4, Passat) across brands and profit centers; 12 component suppliers and their supply \
+         What the tools cover (synthetic data of one car group): the car models of the group across brands and profit centers (users add, edit and delete models in the tool, so \
+         never answer which models exist, or how many, from memory: call list_entities with kind 'models'); 12 component suppliers and their supply \
          contracts (prices, volume tiers, end dates, invoice currency); 6 commodity indices (natural rubber, steel, aluminium, \
          lithium, copper, EU energy); currencies SEK, CZK, USD against EUR; 5 markets (Germany, France, Czech Republic, Sweden, \
          United States) with EV subsidies and a CO2 fleet target; 5 competitors (Tesla, BYD, Mercedes-Benz, BMW, Toyota); \
@@ -408,6 +408,15 @@ mod tests {
         assert!(r.tool_calls.is_empty() && r.blocks.is_empty());
         assert_eq!(script.seen.lock().unwrap().len(), 1, "one model call, no tool round trip");
         assert!(system_prompt("2026-11-27").contains("Call a tool only when"));
+    }
+
+    #[test]
+    fn the_prompt_does_not_freeze_the_model_list() {
+        let p = system_prompt("2026-12-04");
+        for name in ["Golf", "Passat", "Taycan", "15 models"] {
+            assert!(!p.contains(name), "models change at runtime, the prompt must not list {name}");
+        }
+        assert!(p.contains("list_entities"));
     }
 
     #[tokio::test]

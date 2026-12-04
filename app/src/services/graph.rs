@@ -49,6 +49,9 @@ impl Origin {
     fn from_graph(kg: &Kg, graph: &str) -> Origin {
         if let Some(rule) = graph.strip_prefix(&format!("{INFERRED_GRAPH}/")) {
             Origin { kind: "inferred", source: format!("{rule}.ru") }
+        } else if graph.ends_with("/graph/models") {
+            // models are managed in SQLite; their facts are asserted, not derived
+            Origin { kind: "asserted", source: "SQLite (models)".into() }
         } else if graph.ends_with("/erp-facts") {
             Origin { kind: "erp_fact", source: "SQLite".into() }
         } else {
@@ -577,7 +580,10 @@ mod tests {
     fn brand_to_profit_center_uses_asserted_facts_only() {
         let g = explain(&kg(), &req("Golf", "ProfitCenter_Volkswagen")).unwrap();
         assert_eq!(g.paths[0].routes[0].edges.len(), 2);
-        assert!(g.edges.iter().take(2).all(|e| e.origin.kind == "asserted" && e.origin.source.ends_with(".ttl")));
+        assert!(g.edges.iter().take(2).all(|e| e.origin.kind == "asserted"));
+        // the model's brand link is kept in SQLite, the brand's profit center in a Turtle file
+        let sources: BTreeSet<&str> = g.edges.iter().take(2).map(|e| e.origin.source.as_str()).collect();
+        assert!(sources.contains("SQLite (models)") && sources.iter().any(|s| s.ends_with(".ttl")), "{sources:?}");
         // an asserted fact and its inferred inverse are drawn once
         let ids: BTreeSet<&String> = g.paths[0].routes[0].edges.iter().collect();
         assert_eq!(ids.len(), 2);
