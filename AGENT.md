@@ -30,7 +30,8 @@ Three things steer the decision. Change them together.
 The summary in `system_prompt()` is hand-written and lists entity names. When the data changes,
 update it, or the model will claim things that are not there:
 
-- models, suppliers, indices, markets, competitors: seed data and the ontology
+- models: created, edited and deleted in the UI and stored in SQLite (`docs/models.md`), so they change at runtime.
+- suppliers, indices, markets, competitors: seed data and the ontology
   (`ontology/`, `app/src/seed.rs`). Current names come from the `list_entities` tool.
 - a new tool or a removed tool (the latest are `rank_options`, which ranks suppliers, models or sites and shares its measures with the DSS builder in `app/src/services/dss/resources.rs`, and the decision tools in `app/src/services/chat/dss_tools.rs`: `propose_decision`, `create_decision`, `list_decisions`, `set_judgments`, `run_decision`, `mark_final_run`; the ones that save must keep requiring `confirmed: true`, see `docs/dss.md`): update its description in `chat::tools()` and the coverage
   sentence in the prompt.
