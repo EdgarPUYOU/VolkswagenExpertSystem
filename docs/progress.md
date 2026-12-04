@@ -157,6 +157,22 @@ Goal: every answer can show the exact chain of knowledge-graph facts behind it a
 - History is now stored on the server in SQLite (migration `010_chat_history.sql`, `app/src/chat_history.rs`), not in the browser. Sidebar groups by Today, Yesterday, Previous 7 days and Older, with search, rename and delete.
 - API: `GET/POST /api/conversations` (`?q=` search), `GET/PATCH/DELETE /api/conversations/{id}`, `POST /api/conversations/{id}/messages`. The `/api/chat*` endpoints are unchanged.
 
+### Decision wizard pane in the Copilot
+
+- When a user wants to choose, compare or rank options, the model calls `open_decision_wizard` and the Copilot page opens a right-hand pane with the wizard (goal, options, criteria, then the builder's own judgments, method and results). Details in `docs/dss.md`.
+- Backend: `Block::Pane`, the `open_decision_wizard` and `update_wizard` tools, an optional `context` on `ChatRequest` that `llm::pane_context` adds to the system prompt, and a rule-planner phrase match for when no model is connected. 258 Rust tests pass.
+- Web: pane host and URL restore (`?pane=dss&scenario=N`) in `Copilot.tsx`, `components/copilot/pane/DssWizard.tsx`, `ScenarioBuilder` and `PairwiseEditor` extended for the pane (suggestions, Ask Copilot buttons).
+- Checked in a browser (Playwright, no model key, so the model-side steps were simulated by a stubbed stream): pane opens, draft steps, create, accept, edit and reject suggestions, run, reload restore, phone-width overlay. Also checked: rubber what-if, strategies and "create a DSS" with custom options (model replies stubbed). Not checked: a real model choosing `open_decision_wizard` and `update_wizard`.
+
+### The Copilot knows the whole decision (2026-12-04)
+
+- Knowledge base `dss/knowledge.md` with BM25 retrieval (`dss_knowledge`), `get_decision`, computed `review_decision` and `propose_criteria` (criteria and sub-criteria of any depth as drafts the user accepts). 279 Rust tests pass.
+- Drafts are stored on the server and tied to the conversation (migration 011), so the chat answers about "my criteria" with the pane closed. Own criteria can be sub-criteria (`parent`).
+- Rolling conversation summary after every answer, sent back with the next question and stored on the message (not shown to the user). Fewer raw turns are sent when a summary exists.
+- Checked in a browser with the real model (`glm-5.3-flash`): rubber +15% what-if, strategies, "create a DSS" (custom options and four criteria filled in by the model), opinion on the draft criteria after a reload, sub-criteria proposals accepted into a saved decision, Saaty explanation citing the knowledge base, improvement advice from the computed findings. Mock-server runs first covered the tool plumbing.
+- `get_runs` lists and compares runs; a capabilities section in the knowledge base lets the Copilot say what it can and cannot do (checked with the real model: capability list, two labelled runs compared, a delete request declined).
+- Not done: more than one decision per conversation (start a new chat), the model suggesting pairwise values was not exercised with the real model.
+
 ### Findings
 
 - Oxigraph queries see only the default graph unless told otherwise. With one named graph per file, every query returned 0 rows until the adapter set the default graph to the union of all graphs.
