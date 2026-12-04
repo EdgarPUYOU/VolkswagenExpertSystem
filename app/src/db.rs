@@ -13,7 +13,9 @@ const MIGRATIONS: &[(&str, &str)] = &[
     ("005_scenario_kind", include_str!("../migrations/005_scenario_kind.sql")),
     ("006_core_facts", include_str!("../migrations/006_core_facts.sql")),
     ("007_dss", include_str!("../migrations/007_dss.sql")),
-    ("008_chat_history", include_str!("../migrations/008_chat_history.sql")),
+    ("008_models", include_str!("../migrations/008_models.sql")),
+    ("009_model_seed_inputs", include_str!("../migrations/009_model_seed_inputs.sql")),
+    ("010_chat_history", include_str!("../migrations/010_chat_history.sql")),
 ];
 
 pub fn open(path: &Path) -> Result<Connection> {

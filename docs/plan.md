@@ -147,7 +147,7 @@ Build priority follows the build order in section 9: modules 1, 3, 4, 5 and the 
 
 ### 2.8 Copilot and the language-model seam
 
-The "Copilot" page (`/copilot` and `/copilot/:id`) replaces the old floating bubble. It answers questions by calling the same analyses as the pages and draws the result in the conversation: KPI tiles, tables, bar charts and links to the matching page. Layout: app nav, conversation sidebar (history grouped Today, Yesterday, Previous 7 days, Older, with search, rename and delete), chat pane. Conversations are stored server-side in SQLite (`chat_conversations`, `chat_messages`; migration 008, `chat_history.rs`) with `GET/POST /api/conversations` (`?q=` searches), `GET/PATCH/DELETE /api/conversations/{id}` and `POST /api/conversations/{id}/messages`. The chat engine endpoints below are unchanged.
+The "Copilot" page (`/copilot` and `/copilot/:id`) replaces the old floating bubble. It answers questions by calling the same analyses as the pages and draws the result in the conversation: KPI tiles, tables, bar charts and links to the matching page. Layout: app nav, conversation sidebar (history grouped Today, Yesterday, Previous 7 days, Older, with search, rename and delete), chat pane. Conversations are stored server-side in SQLite (`chat_conversations`, `chat_messages`; migration 010, `chat_history.rs`) with `GET/POST /api/conversations` (`?q=` searches), `GET/PATCH/DELETE /api/conversations/{id}` and `POST /api/conversations/{id}/messages`. The chat engine endpoints below are unchanged.
 
 Backend (`services/chat.rs`):
 

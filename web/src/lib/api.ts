@@ -12,6 +12,50 @@ export interface Health {
   kg_triples: number | null
 }
 
+// ---- models
+
+export interface ModelDoc {
+  iri: string
+  id: string
+  label: string
+  brand: string
+  vehicle_type: string | null
+  powertrain: string
+  engine: string | null
+  seat_model: string | null
+  seats: number | null
+  co2: number | null
+  price_segment: string | null
+  rating: number | null
+  price: number
+  planned: number
+  produced: number
+  overhead: number | null
+  markets: string[]
+  components: string[]
+  competitors: string[]
+  interests: string[]
+  uses: string[]
+}
+
+export interface ModelOption {
+  iri: string
+  label: string
+}
+
+export interface ModelOptions {
+  brands: ModelOption[]
+  vehicle_types: ModelOption[]
+  powertrains: ModelOption[]
+  engines: ModelOption[]
+  seat_models: ModelOption[]
+  markets: ModelOption[]
+  components: ModelOption[]
+  competitors: ModelOption[]
+  interests: ModelOption[]
+  uses: ModelOption[]
+}
+
 // ---- scenarios
 
 export interface ShockSpec {
@@ -683,6 +727,17 @@ export const api = {
   health: () => get<Health>('/health'),
   graphs: () => get<GraphStat[]>('/api/kg/graphs'),
   models: () => get<Row[]>('/api/models'),
+  modelOptions: () => get<ModelOptions>('/api/models/options'),
+  model: (id: string) => get<ModelDoc>(`/api/models/${encodeURIComponent(id)}`),
+  createModel: (doc: Partial<ModelDoc>) =>
+    request<ModelDoc>('/api/models', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(doc) }),
+  updateModel: (id: string, doc: Partial<ModelDoc>) =>
+    request<ModelDoc>(`/api/models/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(doc),
+    }),
+  deleteModel: (id: string) => request<{ deleted: string }>(`/api/models/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   contracts: () => get<Row[]>('/api/contracts'),
   dashboard: () => get<Dashboard>('/api/dashboard'),
   series: () => get<Series[]>('/api/market/series'),
