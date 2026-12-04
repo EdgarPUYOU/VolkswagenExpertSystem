@@ -1,0 +1,254 @@
+import { IconArrowUp, IconPlayerStopFilled } from '@tabler/icons-react'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 'react'
+import { BlockView } from '@/components/chat/BlockView'
+import { Markdown } from '@/components/chat/Markdown'
+import { Button } from '@/components/ui/button'
+import { api, streamChat, type ChatBlock, type ChatStreamEvent, type StoredMessage } from '@/lib/api'
+
+interface Streaming {
+  text: string
+  blocks: ChatBlock[]
+  tool?: string
+}
+
+const GREETING = 'Ask me about cost, margin, contracts or suppliers. I run the same analyses as the pages and show the numbers here.'
+
+export function ChatPane({ conversationId, onCreated }: { conversationId?: string; onCreated: (id: string) => void }) {
+  const qc = useQueryClient()
+  const [messages, setMessages] = useState<StoredMessage[]>([])
+  const [loading, setLoading] = useState(!!conversationId)
+  const [loadError, setLoadError] = useState(false)
+  const [input, setInput] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [stream, setStream] = useState<Streaming | null>(null)
+  const abortRef = useRef<AbortController | null>(null)
+  // the conversation this pane just created: its route change must not reload (and wipe) the live stream
+  const ownedRef = useRef<string | undefined>(undefined)
+  const endRef = useRef<HTMLDivElement>(null)
+  const status = useQuery({ queryKey: ['chat-status'], queryFn: api.chatStatus })
+
+  useEffect(() => {
+    if (conversationId && conversationId === ownedRef.current) return
+    abortRef.current?.abort()
+    abortRef.current = null
+    setBusy(false)
+    setStream(null)
+    setLoadError(false)
+    if (!conversationId) {
+      setMessages([])
+      setLoading(false)
+      return
+    }
+    let cancelled = false
+    setLoading(true)
+    api
+      .conversation(conversationId)
+      .then((d) => !cancelled && setMessages(d.messages))
+      .catch(() => !cancelled && (setMessages([]), setLoadError(true)))
+      .finally(() => !cancelled && setLoading(false))
+    return () => {
+      cancelled = true
+    }
+  }, [conversationId])
+
+  useEffect(() => () => abortRef.current?.abort(), [])
+
+  useEffect(() => {
+    endRef.current?.scrollIntoView({ block: 'end' })
+  }, [messages, stream, loading])
+
+  const persist = async (id: string, m: StoredMessage) => {
+    try {
+      await api.saveMessage(id, m)
+    } catch {
+      /* the answer is still on screen; only the history copy is lost */
+    }
+  }
+
+  async function send(text: string) {
+    const message = text.trim()
+    if (!message || busy || loading) return
+    setInput('')
+    const userMsg: StoredMessage = { role: 'user', text: message }
+    const history = messages.filter((m) => !m.error).slice(-8).map((m) => ({ role: m.role, content: m.text }))
+    setMessages((m) => [...m, userMsg])
+    setBusy(true)
+    setStream({ text: '', blocks: [] })
+    const ctrl = new AbortController()
+    abortRef.current = ctrl
+
+    let id = conversationId
+    if (!id) {
+      try {
+        id = (await api.createConversation()).id
+        ownedRef.current = id
+        onCreated(id)
+      } catch {
+        /* chat works without history */
+      }
+    }
+    if (id) await persist(id, userMsg)
+    void qc.invalidateQueries({ queryKey: ['conversations'] })
+
+    const acc: { text: string; blocks: ChatBlock[]; final: StoredMessage | null } = { text: '', blocks: [], final: null }
+    const onEvent = (ev: ChatStreamEvent) => {
+      if (ctrl.signal.aborted) return
+      switch (ev.type) {
+        case 'text':
+          acc.text += ev.delta
+          setStream((s) => ({ text: (s?.text ?? '') + ev.delta, blocks: s?.blocks ?? [] }))
+          break
+        case 'tool':
+          setStream((s) => ({ text: s?.text ?? '', blocks: s?.blocks ?? [], tool: ev.name }))
+          break
+        case 'blocks':
+          acc.blocks = [...acc.blocks, ...ev.blocks]
+          setStream((s) => ({ text: s?.text ?? '', blocks: [...(s?.blocks ?? []), ...ev.blocks] }))
+          break
+        case 'reset':
+          acc.text = ''
+          acc.blocks = []
+          setStream({ text: '', blocks: [] })
+          break
+        case 'done':
+          acc.final = { role: 'assistant', text: ev.reply.text, blocks: ev.reply.blocks, tool_calls: ev.reply.tool_calls }
+          break
+        case 'error':
+          acc.final = { role: 'assistant', text: ev.message, error: true }
+          break
+      }
+    }
+    let reply: StoredMessage | null = null
+    try {
+      await streamChat(message, history, onEvent, ctrl.signal)
+      reply =
+        acc.final ??
+        (acc.text || acc.blocks.length > 0
+          ? { role: 'assistant', text: acc.text, blocks: acc.blocks }
+          : { role: 'assistant', text: 'The answer stream ended without a reply.', error: true })
+    } catch (e) {
+      // Stop keeps what was already written; a real failure becomes an error message
+      if (ctrl.signal.aborted) {
+        if (acc.text || acc.blocks.length > 0) reply = { role: 'assistant', text: acc.text, blocks: acc.blocks }
+      } else {
+        reply = { role: 'assistant', text: e instanceof Error ? e.message : 'Something went wrong.', error: true }
+      }
+    }
+    if (abortRef.current === ctrl) {
+      if (reply) {
+        const r = reply
+        setMessages((m) => [...m, r])
+        if (id) await persist(id, r)
+        void qc.invalidateQueries({ queryKey: ['conversations'] })
+      }
+      abortRef.current = null
+      setStream(null)
+      setBusy(false)
+    }
+  }
+
+  const stop = () => abortRef.current?.abort()
+
+  const onSubmit = (e: FormEvent) => {
+    e.preventDefault()
+    void send(input)
+  }
+  const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+      e.preventDefault()
+      void send(input)
+    }
+  }
+
+  const empty = !loading && messages.length === 0 && !busy
+
+  return (
+    <div className="bg-foreground/10 flex h-full min-h-0 flex-1 flex-col">
+      <div className="flex-1 overflow-y-auto">
+        <div className="mx-auto flex min-h-full w-full max-w-3xl flex-col gap-4 px-4 py-6">
+          {loading && <p className="text-muted-foreground text-sm">Loading chat…</p>}
+          {loadError && <p className="text-destructive text-sm">Could not load this chat. It may have been deleted.</p>}
+          {empty && !loadError && (
+            <div className="my-auto space-y-5 py-10 text-center">
+              <h1 className="text-2xl font-semibold">Copilot</h1>
+              <p className="text-muted-foreground mx-auto max-w-md text-sm">{GREETING}</p>
+              {status.data && (
+                <div className="flex flex-wrap justify-center gap-2">
+                  {status.data.suggestions.map((s) => (
+                    <Button key={s} variant="outline" size="sm" className="h-auto max-w-xs py-1.5 text-left text-xs whitespace-normal" onClick={() => void send(s)}>
+                      {s}
+                    </Button>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+          {messages.map((m, i) =>
+            m.role === 'user' ? (
+              <div key={i} className="flex justify-end">
+                <div className="bg-primary text-primary-foreground max-w-[85%] rounded-2xl px-4 py-2.5 text-sm whitespace-pre-wrap shadow-sm">{m.text}</div>
+              </div>
+            ) : (
+              <div key={i} className="bg-card space-y-2 rounded-2xl border border-foreground/25 px-4 py-3 text-sm shadow-sm">
+                {m.error ? <p className="text-destructive whitespace-pre-wrap">{m.text}</p> : <Markdown>{m.text}</Markdown>}
+                {m.blocks?.map((b, j) => <BlockView key={j} block={b} />)}
+                {m.tool_calls && m.tool_calls.length > 0 && (
+                  <details className="text-muted-foreground text-xs">
+                    <summary className="cursor-pointer">How this was answered</summary>
+                    {m.tool_calls.map((c, k) => (
+                      <pre key={k} className="mt-1 overflow-x-auto rounded border p-1.5 text-[11px]">{c.name}({JSON.stringify(c.args)})</pre>
+                    ))}
+                  </details>
+                )}
+              </div>
+            ),
+          )}
+          {busy &&
+            (stream && (stream.text || stream.blocks.length > 0 || stream.tool) ? (
+              <div className="bg-card space-y-2 rounded-2xl border border-foreground/25 px-4 py-3 text-sm shadow-sm">
+                {stream.text && (
+                  <>
+                    <Markdown>{stream.text}</Markdown>
+                    <span aria-hidden className="bg-foreground/50 inline-block h-3.5 w-1.5 animate-pulse align-text-bottom" />
+                  </>
+                )}
+                {stream.blocks.map((b, j) => <BlockView key={j} block={b} />)}
+                {stream.tool && <div className="text-muted-foreground text-xs">Running {stream.tool}…</div>}
+              </div>
+            ) : (
+              <div className="text-muted-foreground text-sm">Working on it…</div>
+            ))}
+          <div ref={endRef} />
+        </div>
+      </div>
+      <div className="px-4 pt-2 pb-8">
+        <form onSubmit={onSubmit} className="bg-card border-foreground/30 focus-within:ring-ring/50 focus-within:border-foreground/50 mx-auto flex w-full max-w-3xl items-end gap-2 rounded-2xl border-2 p-3 shadow-lg focus-within:ring-2">
+          <textarea
+            className="max-h-56 min-h-14 flex-1 resize-none bg-transparent px-2 py-1.5 text-sm outline-none"
+            placeholder="Ask about margin, contracts, suppliers… (Shift+Enter for a new line)"
+            aria-label="Your question"
+            name="question"
+            rows={2}
+            value={input}
+            onChange={(e) => setInput(e.target.value)}
+            onKeyDown={onKeyDown}
+            autoFocus
+          />
+          {busy ? (
+            <Button type="button" size="icon" aria-label="Stop" onClick={stop}>
+              <IconPlayerStopFilled size={16} aria-hidden />
+            </Button>
+          ) : (
+            <Button type="submit" size="icon" aria-label="Send" disabled={input.trim() === '' || loading}>
+              <IconArrowUp size={16} aria-hidden />
+            </Button>
+          )}
+        </form>
+        <p className="text-muted-foreground mx-auto mt-1.5 max-w-3xl text-center text-xs">
+          {status.data ? (status.data.llm ? 'Language model with tools' : 'Keyword matching, no language model connected') : ' '}
+        </p>
+      </div>
+    </div>
+  )
+}
