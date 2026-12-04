@@ -10,6 +10,7 @@ infra/graphdb-home/
 
 # Editor, OS and tooling noise
 .playwright-mcp/
+.claude/settings.local.json
 .DS_Store
 *.swp
 
