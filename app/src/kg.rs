@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::BufReader;
 use std::path::Path;
+use std::sync::RwLock;
 
 pub const GRAPH_BASE: &str = "http://example.org/volkswagen/graph/";
 /// Prefix of the named graphs that receive the triples derived by the rules: one graph per rule file,
@@ -51,7 +52,8 @@ pub struct InferStats {
 }
 
 pub struct Kg {
-    store: Store,
+    /// Swapped as a whole by `rebuild`, so readers never see a half-built graph.
+    store: RwLock<Store>,
     /// graph IRI -> the TTL file it was loaded from
     graph_files: BTreeMap<String, String>,
 }
@@ -88,11 +90,12 @@ impl Kg {
             graph_files.insert(graph.as_str().to_string(), file.clone());
             stats.push(GraphStat { graph: graph.into_string(), file, triples });
         }
-        Ok((Kg { store, graph_files }, stats))
+        Ok((Kg { store: RwLock::new(store), graph_files }, stats))
     }
 
     /// Write numeric facts (from SQLite) into their own named graph.
     pub fn add_facts(&self, facts: &[Fact]) -> Result<GraphStat> {
+        let store = self.store();
         let graph = NamedNode::new(FACTS_GRAPH)?;
         for f in facts {
             let quad = Quad::new(
@@ -101,9 +104,9 @@ impl Kg {
                 Literal::new_typed_literal(&f.value, NamedNode::new(f.datatype)?),
                 graph.clone(),
             );
-            self.store.insert(&quad)?;
+            store.insert(&quad)?;
         }
-        let triples = self.store.quads_for_pattern(None, None, None, Some(GraphNameRef::NamedNode(graph.as_ref()))).count();
+        let triples = store.quads_for_pattern(None, None, None, Some(GraphNameRef::NamedNode(graph.as_ref()))).count();
         Ok(GraphStat { graph: FACTS_GRAPH.to_string(), file: "(SQLite facts)".to_string(), triples })
     }
 
@@ -111,6 +114,7 @@ impl Kg {
     /// The inferred graph is appended to the stats.
     pub fn load(ontology_dir: &Path, rules_dir: &Path, conn: &rusqlite::Connection) -> Result<(Kg, Vec<GraphStat>, InferStats)> {
         let (kg, mut stats) = Kg::load_dir(ontology_dir)?;
+        stats.push(crate::models::sync(&kg, conn)?);
         stats.push(kg.add_facts(&crate::facts::from_db(&kg, conn)?)?);
         let infer = kg.infer(rules_dir)?;
         stats.push(GraphStat {
@@ -125,6 +129,7 @@ impl Kg {
     /// Rules insert into the inferred graph and read the union of all graphs, so rules can build on
     /// each other regardless of file order.
     pub fn infer(&self, dir: &Path) -> Result<InferStats> {
+        let store = self.store();
         let mut files: Vec<_> = std::fs::read_dir(dir)
             .with_context(|| format!("reading rules dir {}", dir.display()))?
             .filter_map(|e| e.ok().map(|e| e.path()))
@@ -143,7 +148,7 @@ impl Kg {
 
         let mut passes = 0;
         loop {
-            let before = self.store.len()?;
+            let before = store.len()?;
             for (name, text) in &rules {
                 let mut prepared = SparqlEvaluator::new()
                     .parse_update(text)
@@ -152,26 +157,76 @@ impl Kg {
                     spec.set_default_graph_as_union();
                 }
                 prepared
-                    .on_store(&self.store)
+                    .on_store(&store)
                     .execute()
                     .with_context(|| format!("running {name}"))?;
             }
             passes += 1;
-            if self.store.len()? == before {
+            if store.len()? == before {
                 break;
             }
             anyhow::ensure!(passes < MAX_PASSES, "rules did not reach a fixpoint after {MAX_PASSES} passes");
         }
         let prefix = format!("{INFERRED_GRAPH}/");
         let mut inferred = 0;
-        for g in self.store.named_graphs() {
+        for g in store.named_graphs() {
             if let oxigraph::model::NamedOrBlankNode::NamedNode(n) = g?
                 && n.as_str().starts_with(&prefix)
             {
-                inferred += self.store.quads_for_pattern(None, None, None, Some(GraphNameRef::NamedNode(n.as_ref()))).count();
+                inferred += store.quads_for_pattern(None, None, None, Some(GraphNameRef::NamedNode(n.as_ref()))).count();
             }
         }
         Ok(InferStats { passes, inferred })
+    }
+
+    fn store(&self) -> Store {
+        self.store.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Rebuild the whole graph (TTL files, model overlay, SQLite facts, rules) and swap it in.
+    /// Queries running during the rebuild finish on the old graph.
+    pub fn rebuild(&self, ontology_dir: &Path, rules_dir: &Path, conn: &rusqlite::Connection) -> Result<InferStats> {
+        let (fresh, _, infer) = Kg::load(ontology_dir, rules_dir, conn)?;
+        let fresh = fresh.store();
+        *self.store.write().unwrap_or_else(|e| e.into_inner()) = fresh;
+        Ok(infer)
+    }
+
+    /// Remove the asserted triples about `iri`: as subject, and optionally those that point at it.
+    /// `inbound_predicate` limits the inbound removal to one predicate; `None` with `all_inbound` removes every one.
+    pub fn purge(&self, iri: &str, all_inbound: bool, inbound_predicate: Option<&str>) -> Result<usize> {
+        let store = self.store();
+        let node = NamedNode::new(iri)?;
+        let mut doomed: Vec<Quad> = store.quads_for_pattern(Some(node.as_ref().into()), None, None, None).collect::<Result<_, _>>()?;
+        if all_inbound {
+            doomed.extend(store.quads_for_pattern(None, None, Some(node.as_ref().into()), None).collect::<Result<Vec<_>, _>>()?);
+        } else if let Some(p) = inbound_predicate {
+            let p = NamedNode::new(p)?;
+            doomed.extend(store.quads_for_pattern(None, Some(p.as_ref()), Some(node.as_ref().into()), None).collect::<Result<Vec<_>, _>>()?);
+        }
+        for q in &doomed {
+            store.remove(q)?;
+        }
+        Ok(doomed.len())
+    }
+
+    /// Insert asserted triples into a named graph. Each row is (subject, predicate IRI, object, is_iri, datatype).
+    pub fn add_triples(&self, graph: &str, rows: &[(String, String, String, bool, Option<String>)]) -> Result<GraphStat> {
+        let store = self.store();
+        let graph_node = NamedNode::new(graph)?;
+        for (s, p, o, is_iri, dt) in rows {
+            let object: Term = if *is_iri {
+                NamedNode::new(o)?.into()
+            } else {
+                match dt {
+                    Some(d) => Literal::new_typed_literal(o, NamedNode::new(d)?).into(),
+                    None => Literal::new_simple_literal(o).into(),
+                }
+            };
+            store.insert(&Quad::new(NamedNode::new(s)?, NamedNode::new(p)?, object, graph_node.clone()))?;
+        }
+        let triples = store.quads_for_pattern(None, None, None, Some(GraphNameRef::NamedNode(graph_node.as_ref()))).count();
+        Ok(GraphStat { graph: graph.to_string(), file: "(SQLite models)".to_string(), triples })
     }
 
     /// The TTL file a graph was loaded from, if any.
@@ -180,15 +235,16 @@ impl Kg {
     }
 
     pub fn len(&self) -> Result<usize> {
-        Ok(self.store.len()?)
+        Ok(self.store().len()?)
     }
 
     /// Run a SELECT query and return each solution as variable -> lexical value.
     pub fn select(&self, query: &str) -> Result<Vec<Row>> {
+        let store = self.store();
         // Each TTL file lives in its own named graph; queries see their union.
         let mut prepared = SparqlEvaluator::new().parse_query(query)?;
         prepared.dataset_mut().set_default_graph_as_union();
-        let results = prepared.on_store(&self.store).execute()?;
+        let results = prepared.on_store(&store).execute()?;
         let QueryResults::Solutions(solutions) = results else {
             anyhow::bail!("not a SELECT query");
         };

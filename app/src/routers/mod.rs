@@ -32,6 +32,9 @@ pub struct AppState {
     pub kg: Arc<Kg>,
     pub db: Arc<Mutex<rusqlite::Connection>>,
     pub graphs: Arc<Vec<crate::kg::GraphStat>>,
+    /// Where the graph is rebuilt from after a model is created, edited or deleted.
+    pub ontology_dir: Arc<std::path::PathBuf>,
+    pub rules_dir: Arc<std::path::PathBuf>,
     pub llm: Arc<crate::config::LlmConfig>,
     /// `None` when login is switched off.
     pub auth: Option<Arc<crate::auth::Auth>>,
@@ -81,7 +84,9 @@ pub fn router(state: AppState) -> Router {
         .route("/api/me", get(crate::auth::me));
     let guarded = Router::new()
         .route("/api/kg/graphs", get(graphs))
-        .route("/api/models", get(models))
+        .route("/api/models", get(models).post(model_create))
+        .route("/api/models/options", get(model_options))
+        .route("/api/models/{id}", get(model_get).put(model_update).delete(model_delete))
         .route("/api/contracts", get(contracts))
         .route("/api/scenarios/run", post(run_scenario))
         .route("/api/scenarios", get(list_scenarios))
@@ -159,6 +164,49 @@ async fn graphs(State(s): State<AppState>) -> Json<Value> {
 async fn models(State(s): State<AppState>) -> ApiResult {
     let rows = portfolio::models(&s.kg).map_err(internal)?;
     Ok(Json(json!(rows)))
+}
+
+async fn model_options(State(s): State<AppState>) -> ApiResult {
+    Ok(Json(json!(crate::models::options(&s.kg).map_err(internal)?)))
+}
+
+async fn model_get(State(s): State<AppState>, Path(id): Path<String>) -> ApiResult {
+    let conn = db(&s)?;
+    match crate::models::get(&conn, &id).map_err(internal)? {
+        Some(m) => Ok(Json(json!(m))),
+        None => Err((StatusCode::NOT_FOUND, format!("no model {id}"))),
+    }
+}
+
+/// Make the graph, and so every report and the chat, see what the model tables now say.
+fn rebuild_graph(s: &AppState, conn: &mut rusqlite::Connection) -> Result<(), (StatusCode, String)> {
+    s.kg.rebuild(&s.ontology_dir, &s.rules_dir, conn).map_err(|e| internal(format!("{e:#}")))?;
+    crate::seed::refresh_budget_actuals(&s.kg, conn).map_err(|e| internal(format!("{e:#}")))
+}
+
+async fn model_create(State(s): State<AppState>, Json(input): Json<crate::models::ModelDoc>) -> Result<(StatusCode, Json<Value>), (StatusCode, String)> {
+    let mut conn = db(&s)?;
+    let created = crate::models::create(&mut conn, &s.kg, &input).map_err(fail)?;
+    rebuild_graph(&s, &mut conn)?;
+    Ok((StatusCode::CREATED, Json(json!(created))))
+}
+
+async fn model_update(State(s): State<AppState>, Path(id): Path<String>, Json(input): Json<crate::models::ModelDoc>) -> ApiResult {
+    let mut conn = db(&s)?;
+    let Some(updated) = crate::models::update(&mut conn, &s.kg, &id, &input).map_err(fail)? else {
+        return Err((StatusCode::NOT_FOUND, format!("no model {id}")));
+    };
+    rebuild_graph(&s, &mut conn)?;
+    Ok(Json(json!(updated)))
+}
+
+async fn model_delete(State(s): State<AppState>, Path(id): Path<String>) -> ApiResult {
+    let mut conn = db(&s)?;
+    if !crate::models::delete(&mut conn, &id).map_err(fail)? {
+        return Err((StatusCode::NOT_FOUND, format!("no model {id}")));
+    }
+    rebuild_graph(&s, &mut conn)?;
+    Ok(Json(json!({ "deleted": id })))
 }
 
 async fn contracts(State(s): State<AppState>) -> ApiResult {
