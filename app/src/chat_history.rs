@@ -27,6 +27,9 @@ pub struct Message {
     pub tool_calls: Option<Value>,
     #[serde(default)]
     pub error: bool,
+    /// After an assistant answer: the conversation so far, compacted, including this exchange.
+    #[serde(default)]
+    pub summary: Option<String>,
 }
 
 #[derive(Serialize, Debug)]
@@ -93,7 +96,7 @@ fn get_conversation(conn: &Connection, id: &str) -> Result<Option<Conversation>>
 
 pub fn get(conn: &Connection, id: &str) -> Result<Option<ConversationDoc>> {
     let Some(conversation) = get_conversation(conn, id)? else { return Ok(None) };
-    let mut st = conn.prepare("SELECT id, role, text, blocks_json, tool_calls_json, error FROM chat_messages WHERE conversation_id = ?1 ORDER BY id")?;
+    let mut st = conn.prepare("SELECT id, role, text, blocks_json, tool_calls_json, error, summary FROM chat_messages WHERE conversation_id = ?1 ORDER BY id")?;
     let parse = |s: Option<String>| s.and_then(|s| serde_json::from_str::<Value>(&s).ok());
     let messages = st
         .query_map([id], |r| {
@@ -104,6 +107,7 @@ pub fn get(conn: &Connection, id: &str) -> Result<Option<ConversationDoc>> {
                 blocks: parse(r.get(3)?),
                 tool_calls: parse(r.get(4)?),
                 error: r.get::<_, i64>(5)? != 0,
+                summary: r.get(6)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -133,8 +137,8 @@ pub fn append(conn: &mut Connection, id: &str, m: &Message) -> Result<Option<Mes
     let Some(conv) = get_conversation(&tx, id)? else { return Ok(None) };
     let json = |v: &Option<Value>| v.as_ref().map(|v| v.to_string());
     tx.execute(
-        "INSERT INTO chat_messages (conversation_id, role, text, blocks_json, tool_calls_json, error) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        params![id, m.role, m.text, json(&m.blocks), json(&m.tool_calls), m.error as i64],
+        "INSERT INTO chat_messages (conversation_id, role, text, blocks_json, tool_calls_json, error, summary) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![id, m.role, m.text, json(&m.blocks), json(&m.tool_calls), m.error as i64, m.summary],
     )?;
     let msg_id = tx.last_insert_rowid();
     if m.role == "user" && conv.title == "New chat" {
@@ -142,7 +146,7 @@ pub fn append(conn: &mut Connection, id: &str, m: &Message) -> Result<Option<Mes
     }
     tx.execute("UPDATE chat_conversations SET updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id = ?1", [id])?;
     tx.commit()?;
-    Ok(Some(Message { id: msg_id, role: m.role.clone(), text: m.text.clone(), blocks: m.blocks.clone(), tool_calls: m.tool_calls.clone(), error: m.error }))
+    Ok(Some(Message { id: msg_id, role: m.role.clone(), text: m.text.clone(), blocks: m.blocks.clone(), tool_calls: m.tool_calls.clone(), error: m.error, summary: m.summary.clone() }))
 }
 
 #[cfg(test)]
@@ -158,7 +162,7 @@ mod tests {
     }
 
     fn msg(role: &str, text: &str) -> Message {
-        Message { id: 0, role: role.into(), text: text.into(), blocks: None, tool_calls: None, error: false }
+        Message { id: 0, role: role.into(), text: text.into(), blocks: None, tool_calls: None, error: false, summary: None }
     }
 
     #[test]
