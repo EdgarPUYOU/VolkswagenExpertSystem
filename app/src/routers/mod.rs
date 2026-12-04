@@ -93,6 +93,9 @@ pub fn router(state: AppState) -> Router {
         .route("/api/scenarios/combined", get(list_combined).post(run_combined))
         .route("/api/scenarios/combined/{id}", get(get_combined))
         .route("/api/scenarios/{id}", get(get_scenario))
+        .route("/api/conversations", get(conversations).post(conversation_create))
+        .route("/api/conversations/{id}", get(conversation_get).patch(conversation_rename).delete(conversation_delete))
+        .route("/api/conversations/{id}/messages", post(conversation_message))
         .route("/api/chat", post(chat))
         .route("/api/chat/stream", post(chat_stream))
         .route("/api/chat/status", get(chat_status))
@@ -207,6 +210,61 @@ async fn model_delete(State(s): State<AppState>, Path(id): Path<String>) -> ApiR
     }
     rebuild_graph(&s, &mut conn)?;
     Ok(Json(json!({ "deleted": id })))
+}
+
+#[derive(Deserialize)]
+struct ConversationQuery {
+    #[serde(default)]
+    q: String,
+}
+
+#[derive(Deserialize, Default)]
+struct ConversationInput {
+    title: Option<String>,
+}
+
+async fn conversations(State(s): State<AppState>, Query(q): Query<ConversationQuery>) -> ApiResult {
+    let conn = db(&s)?;
+    Ok(Json(json!(crate::chat_history::list(&conn, &q.q).map_err(fail)?)))
+}
+
+async fn conversation_create(State(s): State<AppState>, body: Option<Json<ConversationInput>>) -> Result<(StatusCode, Json<Value>), (StatusCode, String)> {
+    let conn = db(&s)?;
+    let title = body.and_then(|Json(b)| b.title);
+    let created = crate::chat_history::create(&conn, title.as_deref()).map_err(fail)?;
+    Ok((StatusCode::CREATED, Json(json!(created))))
+}
+
+async fn conversation_get(State(s): State<AppState>, Path(id): Path<String>) -> ApiResult {
+    let conn = db(&s)?;
+    let Some(doc) = crate::chat_history::get(&conn, &id).map_err(fail)? else {
+        return Err((StatusCode::NOT_FOUND, format!("no conversation {id}")));
+    };
+    Ok(Json(json!(doc)))
+}
+
+async fn conversation_rename(State(s): State<AppState>, Path(id): Path<String>, Json(input): Json<ConversationInput>) -> ApiResult {
+    let conn = db(&s)?;
+    let Some(c) = crate::chat_history::rename(&conn, &id, input.title.as_deref().unwrap_or("")).map_err(fail)? else {
+        return Err((StatusCode::NOT_FOUND, format!("no conversation {id}")));
+    };
+    Ok(Json(json!(c)))
+}
+
+async fn conversation_delete(State(s): State<AppState>, Path(id): Path<String>) -> ApiResult {
+    let conn = db(&s)?;
+    if !crate::chat_history::delete(&conn, &id).map_err(fail)? {
+        return Err((StatusCode::NOT_FOUND, format!("no conversation {id}")));
+    }
+    Ok(Json(json!({ "deleted": id })))
+}
+
+async fn conversation_message(State(s): State<AppState>, Path(id): Path<String>, Json(m): Json<crate::chat_history::Message>) -> Result<(StatusCode, Json<Value>), (StatusCode, String)> {
+    let mut conn = db(&s)?;
+    let Some(saved) = crate::chat_history::append(&mut conn, &id, &m).map_err(fail)? else {
+        return Err((StatusCode::NOT_FOUND, format!("no conversation {id}")));
+    };
+    Ok((StatusCode::CREATED, Json(json!(saved))))
 }
 
 async fn contracts(State(s): State<AppState>) -> ApiResult {

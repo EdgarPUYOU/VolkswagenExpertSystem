@@ -9,6 +9,7 @@ import {
   IconLayoutDashboard,
   IconLogout,
   IconMenu2,
+  IconSparkles,
   IconX,
   IconSettings,
   IconShoppingCart,
@@ -19,8 +20,7 @@ import {
 import type { Icon } from '@tabler/icons-react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { lazy, Suspense, useEffect, useState } from 'react'
-import { NavLink, Route, Routes } from 'react-router'
-import { ChatBubble } from '@/components/chat/ChatBubble'
+import { NavLink, Route, Routes, useLocation } from 'react-router'
 import { Separator } from '@/components/ui/separator'
 import { api } from '@/lib/api'
 import { cn } from '@/lib/utils'
@@ -38,11 +38,13 @@ import Strategy from '@/pages/Strategy'
 import Suppliers from '@/pages/Suppliers'
 
 const GraphExplain = lazy(() => import('@/pages/GraphExplain'))
+const Copilot = lazy(() => import('@/pages/Copilot'))
 const DssList = lazy(() => import('@/pages/dss/DssList'))
 const DssBuilder = lazy(() => import('@/pages/dss/DssBuilder'))
 
 const nav: { to: string; label: string; icon: Icon }[] = [
   { to: '/', label: 'Dashboard', icon: IconLayoutDashboard },
+  { to: '/copilot', label: 'Copilot', icon: IconSparkles },
   { to: '/scenarios', label: 'Scenario lab', icon: IconAdjustmentsHorizontal },
   { to: '/bad-year', label: 'Bad year', icon: IconCloudStorm },
   { to: '/explain', label: 'Explain a margin', icon: IconTimeline },
@@ -60,6 +62,7 @@ const nav: { to: string; label: string; icon: Icon }[] = [
 export default function App() {
   const qc = useQueryClient()
   const [menuOpen, setMenuOpen] = useState(false)
+  const fullBleed = useLocation().pathname.startsWith('/copilot')
   const session = useQuery({ queryKey: ['session'], queryFn: api.me, staleTime: Infinity, retry: false })
 
   // any API call that answers 401 (expired session, server restart) returns to the login page
@@ -154,10 +157,12 @@ export default function App() {
         <Separator className="mb-4" />
         {sidebar}
       </aside>
-      <main className="min-w-0 flex-1 p-4 pb-20 md:p-6 md:pb-20">
+      <main className={cn('min-w-0 flex-1', !fullBleed && 'p-4 pb-20 md:p-6 md:pb-20')}>
         <Suspense fallback={<p className="text-muted-foreground text-sm">Loading…</p>}>
         <Routes>
           <Route path="/" element={<Dashboard />} />
+          <Route path="/copilot" element={<Copilot />} />
+          <Route path="/copilot/:id" element={<Copilot />} />
           <Route path="/scenarios" element={<Scenarios />} />
           <Route path="/bad-year" element={<BadYear />} />
           <Route path="/explain"element={<Explain />} />
@@ -175,7 +180,6 @@ export default function App() {
         </Routes>
         </Suspense>
       </main>
-      <ChatBubble />
     </div>
   )
 }

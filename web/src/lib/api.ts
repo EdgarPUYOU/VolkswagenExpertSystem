@@ -411,6 +411,28 @@ export interface ChatStatus {
   suggestions: string[]
 }
 
+// ---- copilot history
+
+export interface Conversation {
+  id: string
+  title: string
+  created_at: string
+  updated_at: string
+}
+
+export interface StoredMessage {
+  id?: number
+  role: 'user' | 'assistant'
+  text: string
+  blocks?: ChatBlock[] | null
+  tool_calls?: ChatReply['tool_calls'] | null
+  error?: boolean
+}
+
+export interface ConversationDoc extends Conversation {
+  messages: StoredMessage[]
+}
+
 // ---- explain graph
 
 export interface ExplainRequest {
@@ -748,6 +770,23 @@ export const api = {
       body: JSON.stringify(req),
     }),
   graphEntities: (qs: string) => get<GraphEntity[]>(`/api/graph/entities${q({ q: qs, limit: 20 })}`),
+  conversations: (search = '') => get<Conversation[]>(`/api/conversations${q({ q: search || undefined })}`),
+  conversation: (id: string) => get<ConversationDoc>(`/api/conversations/${encodeURIComponent(id)}`),
+  createConversation: () =>
+    request<Conversation>('/api/conversations', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' }),
+  renameConversation: (id: string, title: string) =>
+    request<Conversation>(`/api/conversations/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ title }),
+    }),
+  deleteConversation: (id: string) => request<{ deleted: string }>(`/api/conversations/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  saveMessage: (id: string, m: StoredMessage) =>
+    request<StoredMessage>(`/api/conversations/${encodeURIComponent(id)}/messages`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(m),
+    }),
   chatStatus: () => get<ChatStatus>('/api/chat/status'),
   savedScenario: (id: number) => get<{ id: number; name: string; result: ScenarioResult }>(`/api/scenarios/${id}`),
   currencyExposure: () => get<CurrencyExposure>('/api/exposure/currency'),

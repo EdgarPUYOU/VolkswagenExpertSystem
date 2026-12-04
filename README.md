@@ -5,7 +5,7 @@ A mini ERP for a car group that answers finance, procurement, strategy and sales
 - a **knowledge graph** (Turtle files in `ontology/`, loaded into an embedded Oxigraph store) for structure and meaning: who supplies what, which contract covers which component, which models use it, which clauses link a contract to a commodity index, which regulations apply where;
 - **SQLite** for numbers: index values, FX rates, prices, planned production, contract terms, budgets, campaigns and financing terms.
 
-The two are joined by IRI. A Rust (`axum`) API runs the analyses, a React front end shows them, and a chat bubble answers questions through the same analyses (a language model when `AI_API_KEY` is set, keyword matching otherwise).
+The two are joined by IRI. A Rust (`axum`) API runs the analyses, a React front end shows them, and a Copilot page (`/copilot`) answers questions through the same analyses (a language model when `AI_API_KEY` is set, keyword matching otherwise).
 
 > **Important:** every supplier, price, contract, customer, regulation and scenario result is synthetic and illustrative. Overheads, index paths and elasticities are calibrated so the demo questions give non-trivial answers. Nothing here describes the real company and nothing here should inform a real purchasing, pricing or investment decision.
 
