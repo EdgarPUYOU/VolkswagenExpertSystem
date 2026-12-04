@@ -29,6 +29,10 @@ pub const MAX_SUMMARY: usize = 1800;
 const MAX_TURN_CHARS: usize = 2000;
 /// Tool data handed back to the model, in characters.
 const MAX_TOOL_CHARS: usize = 8000;
+/// Output budget of one model call. Reasoning models spend part of it thinking before they answer (a call that hit the
+/// old 1500 limit returned no answer at all), so it is generous.
+const MAX_ANSWER_TOKENS: u32 = 6000;
+const MAX_SUMMARY_TOKENS: u32 = 1500;
 const CALL_TIMEOUT: Duration = Duration::from_secs(60);
 /// Waits before each retry of a model call that failed in a way that may pass (a busy provider, a dropped connection).
 /// Two retries at most: a user who still sees an error presses Retry in the chat.
@@ -210,6 +214,9 @@ impl SdkBackend {
 #[derive(Default)]
 struct StreamAcc {
     content: String,
+    finish_reason: Option<String>,
+    /// Characters of "reasoning" text some models stream before (or instead of) the answer.
+    reasoning_chars: usize,
     calls: BTreeMap<u64, (String, String, String)>,
 }
 
@@ -217,6 +224,10 @@ impl StreamAcc {
     /// Takes one chunk and returns the text it carried, if any.
     fn push(&mut self, chunk: &Value) -> Option<String> {
         let delta = &chunk["choices"][0]["delta"];
+        if let Some(r) = chunk["choices"][0]["finish_reason"].as_str() {
+            self.finish_reason = Some(r.to_string());
+        }
+        self.reasoning_chars += delta["reasoning_content"].as_str().or_else(|| delta["reasoning"].as_str()).map_or(0, |r| r.chars().count());
         for c in delta["tool_calls"].as_array().into_iter().flatten() {
             let slot = self.calls.entry(c["index"].as_u64().unwrap_or(0)).or_default();
             if let Some(id) = c["id"].as_str().filter(|v| !v.is_empty()) {
@@ -247,7 +258,7 @@ impl StreamAcc {
                 .collect();
             message["tool_calls"] = json!(calls);
         }
-        json!({ "choices": [{ "message": message }] })
+        json!({ "choices": [{ "message": message, "finish_reason": self.finish_reason, "reasoning_chars": self.reasoning_chars }] })
     }
 }
 
@@ -305,7 +316,8 @@ pub fn pane_context(pane: &Value) -> String {
          or why a consistency ratio above 0.10 is a problem and which pair to revisit. Explain in plain words and tie it to their options and criteria. \
          The user creates the decision with the pane's own button, so do not call propose_decision or create_decision. When they ask you to fill \
          something in, call update_wizard. When they ask which values to use for a pair, call update_wizard with suggestions (needs scenario_id) and a short \
-         reason for each; they accept or edit them. Record judgments with set_judgments only when the user states a value in their own words.\n{}",
+         reason for each; they accept or edit them. Record judgments with set_judgments only when the user states a value in their own words. \
+         Tools that take scenario_id or draft_id use the ids in this state: scenario_id when phase is saved, draft_id when it is a draft. Never tell the user the decision is not saved when this state has a scenario_id.\n{}",
         clip(&pane.to_string(), 4000)
     )
 }
@@ -326,23 +338,74 @@ fn clip(s: &str, max: usize) -> String {
     }
 }
 
+/// Tools that take a `scenario_id` or `draft_id` get the one the wizard pane is on when the model left it out, so a
+/// model that forgets (or cannot find) the id still acts on the decision the user is looking at. `list_decisions`
+/// is left alone: without an id it lists them all.
+fn with_pane_ids(mut args: Value, pane: Option<&Value>, name: &str) -> Value {
+    let Some(pane) = pane else { return args };
+    let takes = |key: &str| chat::tools().iter().any(|t| t.name == name && t.input_schema["properties"].get(key).is_some());
+    if name == "list_decisions" || !args.is_object() {
+        return args;
+    }
+    let missing = |args: &Value, key: &str| args.get(key).is_none_or(|v| v.is_null());
+    if takes("scenario_id") && missing(&args, "scenario_id") && missing(&args, "draft_id") {
+        if let Some(id) = pane["scenario_id"].as_i64() {
+            args["scenario_id"] = json!(id);
+        } else if takes("draft_id") {
+            if let Some(id) = pane["draft_id"].as_i64() {
+                args["draft_id"] = json!(id);
+            }
+        }
+    } else if takes("draft_id") && missing(&args, "draft_id") && missing(&args, "scenario_id") {
+        if let Some(id) = pane["draft_id"].as_i64() {
+            args["draft_id"] = json!(id);
+        }
+    }
+    args
+}
+
 /// Run one tool call and return the text handed back to the model, plus the UI blocks it produced.
 fn run_tool(cx: &Ctx, name: &str, raw_args: &str, today: &str) -> (String, Vec<Block>, Value) {
     let args: Value = if raw_args.trim().is_empty() { json!({}) } else { serde_json::from_str(raw_args).unwrap_or(Value::Null) };
     if args.is_null() {
         return (format!("error: the arguments were not valid JSON: {}", clip(raw_args, 200)), vec![], Value::Null);
     }
+    let args = with_pane_ids(args, cx.pane, name);
     let guard = cx.db.map(|m| m.lock());
     let conn = match &guard {
         Some(Ok(g)) => Some(&**g),
         _ => None,
     };
-    match chat::call_tool_with(conn, cx.kg, cx.snap, cx.md, cx.sd, name, &args, today) {
+    let mut first = chat::call_tool_with(conn, cx.kg, cx.snap, cx.md, cx.sd, name, &args, today);
+    let mut args = args;
+    let mut corrected = None;
+    // a model that invented a decision id gets the decision the user has open, once, and is told so
+    if let (Err(e), Some(open)) = (&first, cx.pane.and_then(|p| p["scenario_id"].as_i64())) {
+        let given = args["scenario_id"].as_i64();
+        if format!("{e:#}").contains("no decision #") && given.is_some_and(|g| g != open) {
+            args["scenario_id"] = json!(open);
+            corrected = Some((given.unwrap_or_default(), open));
+            first = chat::call_tool_with(conn, cx.kg, cx.snap, cx.md, cx.sd, name, &args, today);
+        }
+    }
+    match first {
         Ok(out) => {
             let data = clip(&out.data.to_string(), MAX_TOOL_CHARS);
-            (format!("{}\n\nData (JSON, may be truncated):\n{data}", out.summary), out.blocks, args)
+            let note = corrected.map_or(String::new(), |(g, o)| format!("(Note: there is no decision #{g}; this used decision #{o}, the one open in the wizard.)\n"));
+            (format!("{note}{}\n\nData (JSON, may be truncated):\n{data}", out.summary), out.blocks, args)
         }
-        Err(e) => (format!("error: {e:#}"), vec![], args),
+        Err(e) => {
+            // the model gets the error and may recover; the log says what it tried
+            tracing::warn!(tool = name, args = %clip(&args.to_string(), 400), error = %format!("{e:#}"), "tool call failed");
+            let mut text = format!("error: {e:#}");
+            // a model that guessed an id is pointed at the decision the user has open
+            if let Some(open) = cx.pane.and_then(|p| p["scenario_id"].as_i64()) {
+                if text.contains("no decision #") {
+                    text.push_str(&format!(". The decision open in the wizard is #{open}."));
+                }
+            }
+            (text, vec![], args)
+        }
     }
 }
 
@@ -386,8 +449,9 @@ pub async fn converse_stream<B: ChatBackend>(
     let mut blocks: Vec<Block> = Vec::new();
     let mut calls: Vec<ToolCall> = Vec::new();
     let mut proposed = false;
+    let mut nudged = false;
     for _ in 0..MAX_STEPS {
-        let body = json!({ "model": model, "messages": messages, "tools": tools, "temperature": 0.1, "max_tokens": 1500 });
+        let body = json!({ "model": model, "messages": messages, "tools": tools, "temperature": 0.1, "max_tokens": MAX_ANSWER_TOKENS });
         let mut streamed = false;
         let resp = backend
             .complete_stream(body, &mut |t| {
@@ -403,7 +467,15 @@ pub async fn converse_stream<B: ChatBackend>(
         if requested.is_empty() {
             let text = msg["content"].as_str().unwrap_or("").trim().to_string();
             if text.is_empty() {
-                bail!("the model returned an empty answer");
+                // some models end a turn with nothing after their tool calls: ask once for the answer in words
+                if !nudged {
+                    nudged = true;
+                    messages.push(json!({ "role": "user", "content": "(Automatic note, not from the user.) Your last reply was empty. Answer the user now in words, using the tool results above." }));
+                    continue;
+                }
+                let used: Vec<&str> = calls.iter().map(|c| c.name.as_str()).collect();
+                let why = resp["choices"][0]["finish_reason"].as_str().map_or(String::new(), |r| format!(" (finish_reason={r}, {} reasoning characters)", resp["choices"][0]["reasoning_chars"].as_u64().unwrap_or(0)));
+                bail!("the model returned an empty answer{}{why}", if used.is_empty() { String::new() } else { format!(" after calling {}", used.join(", ")) });
             }
             return Ok(Reply { text, blocks, tool_calls: calls, planner: "llm" });
         }
@@ -447,7 +519,7 @@ pub async fn summarize<B: ChatBackend>(backend: Option<&B>, model: &str, previou
                 { "role": "user", "content": format!("Summary so far:\n{}\n\nLatest exchange:\nUser: {}\nAssistant: {}", if previous.trim().is_empty() { "(none yet)" } else { previous.trim() }, clip(message, 1200), clip(answer, 2500)) }
             ],
             "temperature": 0.1,
-            "max_tokens": 400
+            "max_tokens": MAX_SUMMARY_TOKENS
         });
         if let Ok(resp) = b.complete(body).await {
             if let Some(t) = resp["choices"][0]["message"]["content"].as_str().map(str::trim).filter(|t| !t.is_empty()) {
@@ -645,10 +717,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_empty_answer_after_a_tool_call_is_asked_for_again_once() {
+        let script = Script::new(vec![tool_call("c1", "dashboard", "{}"), text(""), text("Margin is steady, see the dashboard.")]);
+        let r = run(&script, "How are we doing?", &[]).await.unwrap();
+        assert_eq!(r.text, "Margin is steady, see the dashboard.");
+        assert_eq!(r.tool_calls.len(), 1);
+        let seen = script.seen.lock().unwrap();
+        assert_eq!(seen.len(), 3);
+        assert!(seen[2]["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap().contains("Answer the user now in words"));
+        drop(seen);
+        // still empty after the nudge: the error names the tools that ran
+        let stubborn = Script::new(vec![tool_call("c1", "dashboard", "{}"), text(""), text("  ")]);
+        let e = run(&stubborn, "x", &[]).await.unwrap_err().to_string();
+        assert!(e.contains("empty answer after calling dashboard"), "{e}");
+    }
+
+    #[tokio::test]
     async fn runaway_tool_loops_and_empty_answers_are_errors() {
         let looping = Script::new((0..MAX_STEPS).map(|i| tool_call(&i.to_string(), "dashboard", "{}")).collect());
         assert!(run(&looping, "x", &[]).await.unwrap_err().to_string().contains("kept calling tools"));
-        assert!(run(&Script::new(vec![text("  ")]), "x", &[]).await.unwrap_err().to_string().contains("empty"));
+        assert!(run(&Script::new(vec![text("  "), text("")]), "x", &[]).await.unwrap_err().to_string().contains("empty"));
         assert!(run(&Script::new(vec![json!({ "choices": [] })]), "x", &[]).await.is_err());
         assert!(run(&Script::new(vec![]), "x", &[]).await.is_err());
     }
@@ -841,6 +929,47 @@ mod tests {
         let r = run(&script, "I need to pick a supplier", &[]).await.unwrap();
         assert_eq!(r.tool_calls[0].name, "open_decision_wizard");
         assert!(matches!(&r.blocks[..], [Block::Pane { pane, action, .. }] if pane == "dss_wizard" && action == "open"));
+    }
+
+    #[test]
+    fn tools_default_to_the_decision_the_wizard_is_on() {
+        let saved = json!({ "pane": "dss_wizard", "phase": "saved", "scenario_id": 4, "draft_id": 7 });
+        let draft = json!({ "pane": "dss_wizard", "phase": "draft", "scenario_id": null, "draft_id": 7 });
+        // a missing id is filled from the pane: the saved decision first, else the draft
+        assert_eq!(with_pane_ids(json!({}), Some(&saved), "get_decision")["scenario_id"], 4);
+        assert_eq!(with_pane_ids(json!({ "suggestions": [] }), Some(&saved), "update_wizard")["scenario_id"], 4);
+        assert_eq!(with_pane_ids(json!({}), Some(&draft), "review_decision")["draft_id"], 7);
+        assert_eq!(with_pane_ids(json!({}), Some(&saved), "run_decision")["scenario_id"], 4);
+        // an id the model gave is kept (a wrong one is reported, not silently replaced), and some calls are left alone
+        assert_eq!(with_pane_ids(json!({ "scenario_id": 9 }), Some(&saved), "get_decision")["scenario_id"], 9);
+        assert_eq!(with_pane_ids(json!({ "draft_id": 3 }), Some(&saved), "get_decision").get("scenario_id"), None);
+        assert!(with_pane_ids(json!({}), Some(&saved), "list_decisions").get("scenario_id").is_none());
+        assert!(with_pane_ids(json!({}), Some(&saved), "dashboard").get("scenario_id").is_none());
+        assert!(with_pane_ids(json!({}), None, "get_decision").get("scenario_id").is_none());
+    }
+
+    #[tokio::test]
+    async fn an_invented_decision_id_is_replaced_by_the_one_open_in_the_wizard_once() {
+        let (kg, mut conn) = crate::kg::load_for_test();
+        crate::seed::seed(&kg, &mut conn).unwrap();
+        let w = (Snapshot::load(&kg, &conn).unwrap(), MarketData::load(&kg, &conn).unwrap(), SalesData::load(&kg, &conn).unwrap());
+        let ids = crate::services::dss::resources::catalogue("suppliers", &w.0, &w.1).unwrap().items.iter().take(2).map(|i| i.id.clone()).collect();
+        let sid = crate::services::dss::service::create(&conn, &w.0, &w.1, crate::services::dss::service::CreateRequest { name: "Open one".into(), resource_kind: Some("suppliers".into()), items: ids, metrics: vec!["annual_spend".into()], ..Default::default() }).unwrap();
+        let db = std::sync::Mutex::new(conn);
+        let pane = json!({ "pane": "dss_wizard", "phase": "saved", "scenario_id": sid });
+        let cx = Ctx { kg: &kg, snap: &w.0, md: &w.1, sd: &w.2, db: Some(&db), pane: Some(&pane), decision: None, summary: None };
+        // an id that does not exist is replaced by the open decision, and the model is told
+        let (text, _, args) = run_tool(&cx, "get_decision", &format!("{{\"scenario_id\":{}}}", sid + 50), "2026-11-27");
+        assert!(!text.starts_with("error:") && text.contains(&format!("there is no decision #{}", sid + 50)) && text.contains("Open one"), "{text}");
+        assert_eq!(args["scenario_id"], sid);
+        // without a pane the error is the model's to handle, with the way out
+        let bare = Ctx { pane: None, ..cx };
+        let (e, _, _) = run_tool(&bare, "get_decision", r#"{"scenario_id":99}"#, "2026-11-27");
+        assert!(e.starts_with("error:") && e.contains("list_decisions"), "{e}");
+        // a decision id that exists is left alone even when another one is open
+        let other = Ctx { pane: Some(&json!({ "phase": "saved", "scenario_id": 7 })), ..bare };
+        let (ok, _, a2) = run_tool(&other, "get_decision", &format!("{{\"scenario_id\":{sid}}}"), "2026-11-27");
+        assert!(!ok.starts_with("error:") && a2["scenario_id"] == sid);
     }
 
     #[tokio::test]
