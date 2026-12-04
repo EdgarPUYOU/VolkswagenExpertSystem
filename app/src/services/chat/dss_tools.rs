@@ -312,6 +312,16 @@ struct Suggestion {
     reason: Option<String>,
 }
 
+/// The nearest value on the Saaty scale: a whole number from 1 to 9, or its reciprocal. A model may answer 0.33 or 4.4;
+/// the pairwise editor only offers scale values.
+pub fn saaty_snap(v: f64) -> f64 {
+    if v >= 1.0 {
+        v.round().clamp(1.0, 9.0)
+    } else {
+        1.0 / (1.0 / v).round().clamp(1.0, 9.0)
+    }
+}
+
 const STEPS: [&str; 6] = ["goal", "alternatives", "criteria", "judgments", "method", "results"];
 
 /// Open the wizard pane, or change what it shows. The result is a `pane` block the web app turns into the
@@ -375,7 +385,7 @@ fn wizard(db: Option<&Connection>, snap: &Snapshot, md: &MarketData, name: &str,
     let mut suggested = 0;
     if !a.suggestions.is_empty() {
         let (Some(id), Some(conn)) = (a.scenario_id, db) else {
-            return bad("suggestions need a saved decision (scenario_id) and the decision database");
+            return bad("suggestions need scenario_id of a saved decision: it is in the wizard state (phase saved) or in the conversation's current decision in the system prompt");
         };
         let Some(sc) = store::get(conn, id)? else {
             return bad(format!("no decision #{id}; use list_decisions to see the saved ones"));
@@ -390,7 +400,7 @@ fn wizard(db: Option<&Connection>, snap: &Snapshot, md: &MarketData, name: &str,
             if i == j {
                 return bad("a pair needs two different items");
             }
-            out.push(json!({ "scope": scope, "i": i, "j": j, "value": s.value, "reason": s.reason.clone().unwrap_or_default() }));
+            out.push(json!({ "scope": scope, "i": i, "j": j, "value": saaty_snap(s.value), "reason": s.reason.clone().unwrap_or_default() }));
         }
         suggested = out.len();
         props.insert("suggestions".into(), json!(out));
@@ -957,6 +967,23 @@ mod tests {
         assert!(e.contains("Nobody Ltd") && e.contains("Known:"), "{e}");
         assert!(call(None, &snap, &md, "open_decision_wizard", &json!({ "items": ["x"] })).unwrap_err().to_string().contains("kind"));
         assert!(call(None, &snap, &md, "update_wizard", &json!({ "step": "nowhere" })).unwrap_err().to_string().contains("Steps:"));
+    }
+
+    #[test]
+    fn suggested_values_snap_to_the_saaty_scale() {
+        assert_eq!(saaty_snap(3.0), 3.0);
+        assert_eq!(saaty_snap(4.4), 4.0);
+        assert_eq!(saaty_snap(8.6), 9.0);
+        assert_eq!(saaty_snap(1.2), 1.0);
+        assert!((saaty_snap(0.33) - 1.0 / 3.0).abs() < 1e-12);
+        assert!((saaty_snap(0.5) - 0.5).abs() < 1e-12);
+        assert!((saaty_snap(1.0 / 9.0) - 1.0 / 9.0).abs() < 1e-12);
+        let (conn, snap, md) = world();
+        let id = make(&conn, &snap, &md);
+        let out = call(Some(&conn), &snap, &md, "update_wizard", &json!({ "scenario_id": id, "suggestions": [{ "i": "Annual spend", "j": "Lead time", "value": 0.33 }, { "i": "Annual spend", "j": "Support quality", "value": 4.6 }] })).unwrap();
+        let (_, _, props) = pane_of(&out);
+        assert!((props["suggestions"][0]["value"].as_f64().unwrap() - 1.0 / 3.0).abs() < 1e-12);
+        assert_eq!(props["suggestions"][1]["value"], 5.0);
     }
 
     #[test]
