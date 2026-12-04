@@ -6,6 +6,7 @@
 //! The planner is the only part that guesses; swap it for an LLM that calls the same tools and
 //! nothing else changes. Tools never accept SPARQL or SQL.
 
+mod dss_advice;
 mod dss_tools;
 
 use super::combined::{self, CombinedRequest};
@@ -60,6 +61,9 @@ pub enum Block {
         #[serde(skip_serializing_if = "Option::is_none")]
         shocks: Option<Vec<ShockSpec>>,
     },
+    /// Not drawn in the chat: the web app opens (`action` "open") or changes (`"update"`) a side pane.
+    /// `props` is the pane's own state, for the decision wizard its draft, step and suggestions.
+    Pane { pane: String, action: String, props: Value },
 }
 
 #[derive(Serialize, Debug)]
@@ -97,6 +101,15 @@ pub struct ChatRequest {
     /// Earlier turns for the language model; the rule-based planner ignores them.
     #[serde(default)]
     pub history: Vec<Turn>,
+    /// What the open side pane shows (the decision wizard's step and state), so the model can explain it.
+    #[serde(default)]
+    pub context: Option<Value>,
+    /// The conversation this question belongs to, so the server can look up its current decision.
+    #[serde(default)]
+    pub conversation_id: Option<String>,
+    /// The running summary of the conversation after the last answer (what the client got back with it).
+    #[serde(default)]
+    pub summary: Option<String>,
 }
 
 // ---------------------------------------------------------------- formatting
@@ -174,7 +187,13 @@ fn parse<T: DeserializeOwned>(args: &Value) -> Result<T> {
 pub fn tools() -> Vec<Tool> {
     let mut all = base_tools();
     all.extend(dss_tools::tools());
+    all.extend(dss_advice::tools());
     all
+}
+
+/// The decision a conversation is working on, described for the system prompt. `None` when it has none.
+pub fn conversation_decision(conn: &rusqlite::Connection, snap: &Snapshot, md: &MarketData, conversation_id: &str) -> Option<String> {
+    dss_advice::conversation_context(conn, snap, md, conversation_id)
 }
 
 /// Tools that save something; the language-model layer will not run them in the turn that proposed one.
@@ -508,7 +527,10 @@ pub fn call_tool(kg: &Kg, snap: &Snapshot, md: &MarketData, sd: &SalesData, name
 /// Like `call_tool`, with the decision database for the tools that read or save decisions.
 #[allow(clippy::too_many_arguments)]
 pub fn call_tool_with(db: Option<&rusqlite::Connection>, kg: &Kg, snap: &Snapshot, md: &MarketData, sd: &SalesData, name: &str, args: &Value, today: &str) -> Result<ToolOutput> {
-    if name == "propose_decision" || dss_tools::NEEDS_DB.contains(&name) {
+    if dss_advice::ALL.contains(&name) {
+        return dss_advice::call(db, snap, md, name, args);
+    }
+    if dss_tools::handles(name) {
         return dss_tools::call(db, snap, md, name, args);
     }
     if name == "explain_path" {
@@ -1453,11 +1475,42 @@ fn call(kg: &Kg, snap: &Snapshot, md: &MarketData, sd: &SalesData, name: &str, a
     Ok(Reply { text, blocks: out.blocks, tool_calls: vec![ToolCall { name: name.into(), args }], planner: "rules" })
 }
 
+/// The wizard pane's "Ask Copilot" buttons send fixed sentences. Without a language model these get a fixed answer
+/// instead of the generic help text. `None` when the message is not one of them.
+fn wizard_help(message: &str) -> Option<String> {
+    let step = message.strip_prefix("I am on the \"")?.split('"').next()?;
+    if !message.contains("step of") {
+        return None;
+    }
+    let text = match step.to_lowercase().as_str() {
+        "goal" => "The goal step names the decision and says what it should achieve, so everyone compares the options for the same reason. Give it a short name, write the goal in one sentence, and say what you are choosing between (suppliers, models, sites or your own options). Then go to Options.",
+        "options" | "alternatives" => "The options are the things you compare, at least two. Tick the ones from the data, or for your own options write one per line. Keep to the realistic ones: every extra option adds comparisons later.",
+        "criteria" => "Criteria are what the options are judged on. Measured criteria come from the data and are compared by their values. Your own criteria, such as risk or strategic fit, have no numbers, so you compare the options pair by pair on them in the next step. Pick a few that really matter; each one adds questions. Then press Create decision.",
+        "judgments" => "Judgments are your pairwise comparisons, the input AHP turns into weights. For each pair you say which matters more (criteria) or which is better (options under a criterion) on a scale: 1 equal, 3 moderately, 5 strongly, 7 very strongly, 9 extremely. The consistency ratio (CR) must stay at or below 0.10. If it is higher, change the pair the pane flags. Unjudged pairs count as equal. A language model can draft values for you; without one, pick them by hand or use the AI suggest button.",
+        "method" => "The method step chooses how criteria weights are found: AHP from your judgments, typed weights, rank order, or weights taken from the data. AHP with the defaults is right for most decisions. Change it only if you want weights without pairwise questions.",
+        "results" => "Results runs the decision and keeps the run with the data and judgments it used. Read the ranking, then check how stable the winner is when weights move. Mark a run final only when you are satisfied: that replaces the earlier final run.",
+        _ => return None,
+    };
+    Some(text.to_string())
+}
+
 /// Map a sentence to one tool call. Returns help text when nothing matches.
 pub fn plan(kg: &Kg, snap: &Snapshot, md: &MarketData, sd: &SalesData, message: &str, today: &str) -> Result<Reply> {
+    if let Some(text) = wizard_help(message.trim()) {
+        return Ok(Reply { text, blocks: vec![], tool_calls: vec![], planner: "rules" });
+    }
+    if message.trim().starts_with("Recommend pairwise values") {
+        let text = "Drafting pairwise values needs the language model, and none is connected. Pick the values by hand, or press \"AI suggest judgments\" above the pairs for a data-based draft.".to_string();
+        return Ok(Reply { text, blocks: vec![], tool_calls: vec![], planner: "rules" });
+    }
     let lower = message.to_lowercase();
     let lower = lower.trim();
 
+    if has_any(lower, &["help me decide", "help me choose", "need to decide", "need to choose", "make a decision", "create a decision", "new decision", "decision wizard", "build a decision", "set up a decision", "create a dss", "create dss", "build a dss", "decision support"]) {
+        let out = call_tool(kg, snap, md, sd, "open_decision_wizard", &json!({}), today)?;
+        let text = "I opened the decision wizard in the side pane. Set the goal, pick the options and criteria, then compare them pair by pair. Ask me about any step.".to_string();
+        return Ok(Reply { text, blocks: out.blocks, tool_calls: vec![ToolCall { name: "open_decision_wizard".into(), args: json!({}) }], planner: "rules" });
+    }
     if lower.is_empty() || has_any(lower, &["help", "what can you", "what can i ask", "how do i use"]) {
         return Ok(Reply { text: help_text(), blocks: vec![], tool_calls: vec![], planner: "rules" });
     }
@@ -1643,13 +1696,16 @@ mod tests {
             ("combined_scenario", json!({ "shocks": [{ "kind": "commodity", "target": "NaturalRubber", "percent": 15 }], "subsidy_markets": ["Germany"] })),
             ("explain_path", json!({ "from": "NaturalRubber", "to": "Golf" })),
             ("rank_options", json!({ "kind": "suppliers", "criteria": [{ "metric": "annual_spend", "weight": 3 }, { "metric": "lead_time_days", "weight": 1 }] })),
+            ("open_decision_wizard", json!({ "kind": "suppliers", "items": ["Illustrative Battery Systems", "Northstar Seating"] })),
+            ("update_wizard", json!({ "step": "criteria", "goal": "Pick one" })),
+            ("dss_knowledge", json!({ "query": "consistency ratio" })),
             ("propose_decision", json!({ "name": "Pick", "kind": "suppliers", "items": ["Illustrative Battery Systems", "Northstar Seating"] })),
             ("list_entities", json!({ "kind": "models" })),
             ("list_entities", json!({ "kind": "markets" })),
             ("list_entities", json!({ "kind": "competitors" })),
         ];
         let covered: std::collections::BTreeSet<_> = samples.iter().map(|s| s.0).collect();
-        let with_db: std::collections::BTreeSet<_> = dss_tools::NEEDS_DB.iter().copied().collect();
+        let with_db: std::collections::BTreeSet<_> = dss_tools::NEEDS_DB.iter().chain(dss_advice::NEEDS_DB.iter()).copied().collect();
         assert_eq!(covered.union(&with_db).copied().collect::<std::collections::BTreeSet<_>>(), tools().iter().map(|t| t.name).collect(), "a sample for every tool (the database tools are tested in dss_tools)");
         for (name, args) in samples {
             let out = call_tool(&snap.3, &snap.0, &snap.1, &snap.2, name, &args, TODAY).unwrap_or_else(|e| panic!("{name}: {e:#}"));
@@ -1785,6 +1841,45 @@ mod tests {
             let r = plan(&kg, &snap, &md, &sd, m, "2026-11-27").unwrap();
             assert!(r.tool_calls.is_empty() && !r.text.contains("did not understand"), "{m}");
         }
+    }
+
+    #[test]
+    fn deciding_opens_the_wizard_pane_without_a_model() {
+        let (kg, mut conn) = crate::kg::load_for_test();
+        crate::seed::seed(&kg, &mut conn).unwrap();
+        let snap = Snapshot::load(&kg, &conn).unwrap();
+        let (md, sd) = (MarketData::load(&kg, &conn).unwrap(), SalesData::load(&kg, &conn).unwrap());
+        for m in ["Help me decide on a supplier", "I need to make a decision", "open the decision wizard"] {
+            let r = plan(&kg, &snap, &md, &sd, m, "2026-11-27").unwrap();
+            assert_eq!(r.tool_calls[0].name, "open_decision_wizard", "{m}");
+            assert!(matches!(&r.blocks[..], [Block::Pane { action, .. }] if action == "open"), "{m}");
+            assert!(r.text.contains("side pane"), "the reply is for the user, not the model: {}", r.text);
+        }
+    }
+
+    #[test]
+    fn the_wizard_buttons_get_an_answer_without_a_model() {
+        let (kg, mut conn) = crate::kg::load_for_test();
+        crate::seed::seed(&kg, &mut conn).unwrap();
+        let snap = Snapshot::load(&kg, &conn).unwrap();
+        let (md, sd) = (MarketData::load(&kg, &conn).unwrap(), SalesData::load(&kg, &conn).unwrap());
+        for step in ["Goal", "Options", "Alternatives", "Criteria", "Judgments", "Method", "Results"] {
+            let q = format!("I am on the \"{step}\" step of my decision. Explain what it is for and what I should do here.");
+            let r = plan(&kg, &snap, &md, &sd, &q, "2026-11-27").unwrap();
+            assert!(r.tool_calls.is_empty() && !r.text.contains("Try:"), "{step}: {}", r.text);
+        }
+        let j = plan(&kg, &snap, &md, &sd, "I am on the \"Judgments\" step of my decision. Explain what it is for and what I should do here.", "2026-11-27").unwrap();
+        assert!(j.text.contains("0.10") && j.text.contains("Saaty") == false && j.text.contains("1 equal"));
+        let r = plan(&kg, &snap, &md, &sd, "Recommend pairwise values for \"the main criteria\" and tell me why. I will accept or change them.", "2026-11-27").unwrap();
+        assert!(r.text.contains("language model"), "{}", r.text);
+    }
+
+    #[test]
+    fn a_request_may_carry_the_pane_state() {
+        let r: ChatRequest = serde_json::from_str(r#"{"message":"hi","context":{"pane":"dss_wizard","step":"goal"}}"#).unwrap();
+        assert_eq!(r.context.unwrap()["step"], "goal");
+        let none: ChatRequest = serde_json::from_str(r#"{"message":"hi"}"#).unwrap();
+        assert!(none.context.is_none());
     }
 
     #[test]

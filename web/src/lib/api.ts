@@ -389,12 +389,18 @@ export type ChatBlock =
   | { type: 'table'; title: string; columns: string[]; rows: string[][] }
   | { type: 'bars'; title: string; unit: string; items: { label: string; value: number }[] }
   | { type: 'link'; label: string; to: string; shocks?: ShockSpec[] }
+  /** Opens or changes a side pane next to the chat; drawn in the chat only as a small button. */
+  | { type: 'pane'; pane: string; action: 'open' | 'update'; props: Record<string, unknown> }
 
 export interface ChatReply {
   text: string
   blocks: ChatBlock[]
   tool_calls: { name: string; args: unknown }[]
   planner: string
+  /** The conversation so far, compacted, including this exchange. Send it back with the next question. */
+  summary?: string
+  /** The model could not be reached, so the keyword planner answered; the chat can offer to try the model again. */
+  degraded?: boolean
 }
 
 export type ChatStreamEvent =
@@ -427,6 +433,10 @@ export interface StoredMessage {
   blocks?: ChatBlock[] | null
   tool_calls?: ChatReply['tool_calls'] | null
   error?: boolean
+  /** After an assistant answer: the conversation so far, compacted. */
+  summary?: string | null
+  /** Runtime only: answered by keyword matching because the model failed. Offers a retry. */
+  degraded?: boolean
 }
 
 export interface ConversationDoc extends Conversation {
@@ -506,8 +516,22 @@ export async function streamChat(
   history: ChatHistory,
   onEvent: (ev: ChatStreamEvent) => void,
   signal?: AbortSignal,
+  extra?: {
+    /** What the open side pane shows, so the model can explain it. */
+    context?: Record<string, unknown> | null
+    /** The conversation, so the server can look up the decision it is working on. */
+    conversationId?: string
+    /** The summary that came back with the last answer. */
+    summary?: string
+  },
 ): Promise<void> {
-  const body = JSON.stringify({ message, history })
+  const body = JSON.stringify({
+    message,
+    history,
+    ...(extra?.context ? { context: extra.context } : {}),
+    ...(extra?.conversationId ? { conversation_id: extra.conversationId } : {}),
+    ...(extra?.summary ? { summary: extra.summary } : {}),
+  })
   const headers = { 'content-type': 'application/json' }
   const res = await fetch('/api/chat/stream', { method: 'POST', headers, body, signal })
   if (!res.ok || !res.body) {

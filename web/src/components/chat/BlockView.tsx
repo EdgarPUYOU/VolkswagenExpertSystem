@@ -9,7 +9,7 @@ import { cn } from '@/lib/utils'
 
 const config = { value: { label: 'Value', color: 'var(--chart-1)' } } satisfies ChartConfig
 
-export function BlockView({ block, onNavigate }: { block: ChatBlock; onNavigate?: () => void }) {
+export function BlockView({ block, onNavigate, onPane }: { block: ChatBlock; onNavigate?: () => void; onPane?: (block: Extract<ChatBlock, { type: 'pane' }>) => void }) {
   switch (block.type) {
     case 'kpis':
       return (
@@ -64,6 +64,13 @@ export function BlockView({ block, onNavigate }: { block: ChatBlock; onNavigate?
           </ChartContainer>
         </div>
       )
+    case 'pane':
+      // an update only changes the open pane; the chat shows a way back to it for an open
+      return block.action === 'open' && onPane ? (
+        <Button variant="outline" size="sm" onClick={() => onPane(block)}>
+          Open the decision wizard
+        </Button>
+      ) : null
     case 'link':
       return (
         <Button variant="outline" size="sm" render={<Link to={block.to} state={block.shocks ? { shocks: block.shocks } : undefined} onClick={onNavigate} />}>

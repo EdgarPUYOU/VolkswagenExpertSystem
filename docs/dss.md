@@ -85,3 +85,60 @@ Safeguards: `create_decision` and `mark_final_run` refuse without `confirmed: tr
 `propose_decision`, so the user always gets a message in between. The system prompt tells the model to record only what the user said.
 The tools get the database through `chat::call_tool_with`; `call_tool` without one returns a clear error for the database tools.
 Not in chat: the AI judge (`/api/dss/ai/judge`). The model proposes values from the user's words, and the AI buttons stay on the builder page.
+
+### Decision wizard pane
+
+Asking the Copilot to make a decision (choose, compare, rank, pick) opens a pane to the right of the chat (full screen on a phone). The model calls
+`open_decision_wizard` once, with whatever the user already said (name, goal, kind, items, metrics, own criteria), and the web app turns the resulting
+`pane` block into the pane. The pane URL is `/copilot/:id?pane=dss&scenario=N`, so a reload brings it back.
+
+| Phase | What shows | Saved? |
+|---|---|---|
+| Draft (steps Goal, Options, Criteria) | Small forms, kept in `sessionStorage` | No. The **Create decision** button is the user's confirmation |
+| Saved (steps Goal to Results) | `ScenarioBuilder` (the `/dss/:id` page's builder) inside the pane, autosaved | Yes, as on the builder page |
+
+The pane and the chat talk both ways:
+
+- **Pane to chat.** Every question carries `context`: the step, the draft or the saved decision (options, criteria, each pairwise group with its judged count, CR and
+  worst pair). `llm::pane_context` adds it to the system prompt as data, so "what does 5 mean here?" or "why is my CR high?" is answered about the pair on screen.
+  **Ask Copilot** buttons send a prefilled question for the current step or group.
+- **Chat to pane.** `update_wizard` fills the draft, moves to a step, or sends `suggestions` for a group (needs `scenario_id`; names are resolved to ids, values must be on 1/9 to 9).
+  Tools return a `pane` block with `action` `open` or `update`; the pane has to merge each one (`rev` changes every time).
+
+Options need not come from the data. After a scenario answer and a few strategies in the chat, "create a DSS for these" makes the model open the wizard with
+`kind: "custom"`, the strategies as `items` and its own criteria (for example cost, risk, speed); the pane shows them as typed options and the user judges them pair by pair.
+
+Without a language model the keyword planner answers the **Ask Copilot** step questions from fixed text (`wizard_help` in `chat.rs`) and says that drafting values needs a model.
+
+Pairwise values come either way and the user keeps control. A Copilot suggestion is a draft with its reason: accept (saved as `source: ai`, reason as the note), change the value
+first (then `manual`), or reject. Typing a value in the matrix is always possible, and the existing "AI suggest judgments" button still works. When the user states a value in words,
+the model records it with `set_judgments`; the web app reloads the decision after any decision tool ran.
+
+The chat-only flow (`propose_decision` to `mark_final_run`) stays for API clients and for users who ask to do it all in chat; the prompt prefers the pane. While a pane is open the prompt
+tells the model not to call `propose_decision` or `create_decision`.
+
+To add another pane: a `Block::Pane` with a new `pane` name from a tool, one entry in `PANES` in `web/src/pages/Copilot.tsx`, and a component that takes `props`, `rev` and `onContext`.
+
+### The Copilot knows the whole decision
+
+Five more chat tools (`app/src/services/chat/dss_advice.rs`) let the Copilot explain the method, read a decision, judge it and improve it. None of them calculates anything the engine does not.
+
+| Tool | Does | Saves? |
+|---|---|---|
+| `dss_knowledge` | Looks up the method: BM25 keyword search over `app/src/services/dss/knowledge.md` (AHP, Saaty scale, CR and how to fix it, criteria and sub-criteria design, weighting and ranking methods, sensitivity, improvement checklist, common mistakes, how the builder works). The model answers from the passages and names the section | No |
+| `get_decision` | The whole decision as JSON: goal, options, criteria tree with local and overall weights, every pairwise group (judged, CR, worst pair), ranking, winner gap, weights that flip the winner, warnings. Takes `scenario_id` or `draft_id` | No |
+| `get_runs` | Lists the runs of a decision (newest first, which is final), or compares up to four side by side: winner, ranking with scores, criteria weights, judgments used. A decision can be run any number of times (`run_decision` keeps every run) | No |
+| `review_decision` | Findings computed from the spec, judgments and the live result, most serious first, each with a suggestion: too few or too many criteria, one-child groups, deep trees, look-alike criteria, suspect directions, CR above 0.10, missing judgments, extreme values, no reasons, a dominant or negligible weight, a close or fragile winner, no run yet. For a draft it checks the structure only | No |
+| `propose_criteria` | A criteria tree of any depth (a `parent` is the label of an existing criterion or one earlier in the list). It arrives in the pane as a "Copilot proposes N criteria" card; the user adds all, rejects one or discards | Only when the user accepts |
+
+Why not a vector store: the knowledge is a few dozen kilobytes of curated text, so keyword retrieval is exact enough and needs no embedding service or extra index. If the corpus grows to hundreds of pages, swap `knowledge::search` for embeddings; the tool stays the same.
+
+**The conversation's decision.** A draft is stored on the server (`011_dss_drafts.sql`, `app/src/services/dss/drafts.rs`, `GET/POST /api/dss/drafts`, `GET/PUT /api/dss/drafts/{id}`) and linked to the conversation; creating the decision links the scenario to the draft. The chat request carries `conversation_id`, and the server puts the conversation's current decision (the draft, or the scenario it became) in the system prompt. So "what do you think of my criteria?" is answered about the right decision with the pane closed, after a reload, and many turns later. The pane also sends its live state (`context`), which carries `draft_id`.
+
+**Own criteria with sub-criteria.** `NewCriterion.parent` (label or id, earlier in the list) makes a sub-criterion when creating a decision; the parent becomes a group. A measured criterion cannot be a parent. In the draft and in `DssList` the own criteria rows have an "Under" select.
+
+**What it tells users it can do.** The section "What the Copilot can do with decisions" in `knowledge.md` is the single list of capabilities and limits (can on its own, can when asked, needs its own yes, cannot). The system prompt tells the model to answer "what can you do" from it through `dss_knowledge`, and to say plainly when a request is outside it (change the method, edit or delete criteria, alternatives or a decision, delete runs). Keep that section in step with the tools: a new tool or a new limit means a new line there.
+
+### Running summary of the conversation
+
+After each answer the server returns `summary` (in the `done` reply): the earlier summary compacted together with the last exchange. A model writes it (at most about 160 words, one extra call); without a model, or when the call fails, `llm::rule_summary` appends one line per exchange and drops the oldest first (at most 1800 characters). The client keeps it and sends it with the next question; with a summary only the last 4 turns are sent as they were said (8 without). It is stored on the assistant message (`chat_messages.summary`) so a reloaded chat carries on from it. It is for the model only and is not shown in the chat.

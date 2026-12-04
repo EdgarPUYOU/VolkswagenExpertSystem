@@ -1,4 +1,4 @@
-import { IconArrowLeft, IconCornerDownRight, IconPlus, IconTrash } from '@tabler/icons-react'
+import { IconArrowLeft, IconCornerDownRight, IconPlus, IconSparkles, IconTrash } from '@tabler/icons-react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { Link, useParams } from 'react-router'
@@ -24,6 +24,7 @@ import {
   usesAhpWeights,
   type AhpTrace,
   type Catalogue,
+  type CriteriaChange,
   type Criterion,
   type DssResult,
   type DssSpec,
@@ -31,12 +32,84 @@ import {
   type Scenario,
 } from '@/lib/dss'
 import { cn } from '@/lib/utils'
+import { ProposedCriteria } from '@/components/copilot/pane/ProposedCriteria'
 import { MethodStep, syncWeighting } from './Method'
 import { PairwiseEditor } from './Pairwise'
 import { ResultsStep } from './Results'
 
 const STEPS = ['Goal', 'Alternatives', 'Criteria', 'Judgments', 'Method', 'Results'] as const
 type Step = (typeof STEPS)[number]
+/** The step names the Copilot and the wizard pane use (lower case) to the builder's. */
+const STEP_BY_KEY: Record<string, Step> = Object.fromEntries(STEPS.map((s) => [s.toLowerCase(), s]))
+
+/** The criteria a list of proposals adds to a spec: each under its parent (which becomes a group), skipping names that exist and parents that are gone. */
+function applyCriteriaChanges(spec: DssSpec, changes: CriteriaChange[]): DssSpec {
+  let cs = spec.criteria
+  for (const ch of changes) {
+    const parent = ch.parent_id ? cs.find((c) => c.id === ch.parent_id) : ch.parent ? cs.find((c) => c.label.toLowerCase() === ch.parent!.toLowerCase()) : undefined
+    if ((ch.parent || ch.parent_id) && !parent) continue
+    if (cs.some((c) => c.label.toLowerCase() === ch.label.toLowerCase())) continue
+    const id = uniqueId(ch.label, cs.map((c) => c.id))
+    cs = [...(parent ? asGroup(cs, parent.id) : cs), { id, label: ch.label, direction: ch.direction, values: {}, parent: parent?.id ?? null }]
+  }
+  return { ...spec, criteria: cs }
+}
+
+/** Wiring for the builder when it sits in the Copilot wizard pane instead of its own page. */
+export interface BuilderPane {
+  /** Step asked for by the Copilot; `rev` changes every time it asks, so the same step can be asked twice. */
+  step?: string
+  rev: number
+  /** The Copilot's recommended pairwise values (drafts) and a counter that changes when new ones arrive. */
+  suggestions: Judgment[]
+  suggestionsRev: number
+  onSuggestions: (next: Judgment[]) => void
+  /** Criteria and sub-criteria the Copilot proposes (drafts) and a way to change that list. */
+  criteriaChanges: CriteriaChange[]
+  onCriteriaChanges: (next: CriteriaChange[]) => void
+  /** What the user sees right now, for the Copilot to explain. */
+  onContext: (ctx: Record<string, unknown>) => void
+  /** Send a question to the Copilot chat. */
+  onAsk: (text: string) => void
+}
+
+/** The state the Copilot is told about: step, options, criteria and every pairwise group with its consistency. */
+function wizardContext(a: { id: number; name: string; goal: string; kind: string; step: string; spec: DssSpec; judgments: Judgment[]; preview?: DssResult }) {
+  const { spec, judgments, preview } = a
+  const missing = missingPerScope(spec, judgments)
+  const groups = judgmentScopes(spec).map((s) => {
+    const t: AhpTrace | undefined = s.kind === 'leaf' ? preview?.local.find((l) => l.criterion === s.id)?.ahp : criteriaTraceFor(preview?.weighting, s.id)
+    const n = s.items.length
+    const crit = s.kind === 'leaf' ? spec.criteria.find((c) => c.id === s.id) : undefined
+    const title = s.id === CRITERIA_SCOPE ? 'Main criteria' : s.kind === 'group' ? `Sub-criteria of ${s.label}` : `Options under ${s.label}`
+    return {
+      scope: s.id,
+      title,
+      items: s.items.map((i) => i.label),
+      judged: judgments.filter((j) => j.scope === s.id).length,
+      total: (n * (n - 1)) / 2,
+      missing: missing[s.id] ?? 0,
+      measured: !!crit && isMeasured(crit),
+      cr: t ? Number(t.cr.toFixed(3)) : null,
+      consistent: t ? t.consistent : null,
+      worst: t?.worst && !t.consistent ? `${s.items[t.worst.i]?.label} vs ${s.items[t.worst.j]?.label}: judged ${t.worst.given.toFixed(2)}, the other answers imply about ${t.worst.suggested.toFixed(2)}` : null,
+    }
+  })
+  return {
+    pane: 'dss_wizard',
+    phase: 'saved',
+    scenario_id: a.id,
+    step: a.step.toLowerCase(),
+    name: a.name,
+    goal: a.goal,
+    kind: a.kind,
+    alternatives: spec.alternatives.map((x) => x.label),
+    criteria: spec.criteria.map((c) => ({ label: c.label, direction: c.direction, how: isGroup(spec.criteria, c.id) ? 'group' : isMeasured(c) ? 'measured' : 'judged', parent: spec.criteria.find((p) => p.id === c.parent)?.label ?? null })),
+    weighting: spec.weighting.method,
+    groups,
+    pairs_still_open: Object.values(missing).reduce((x, y) => x + y, 0),
+  }
+}
 
 function useDebounced<T>(value: T, ms: number): T {
   const [v, setV] = useState(value)
@@ -59,13 +132,17 @@ const mean = (xs: number[]) => (xs.length ? xs.reduce((a, b) => a + b, 0) / xs.l
 type Saved = 'saved' | 'saving' | 'error'
 
 export default function DssBuilder() {
-  const id = Number(useParams().id)
-  const scenario = useQuery({ queryKey: ['dss', 'scenario', id], queryFn: () => dss.get(id), staleTime: Infinity })
-  if (scenario.isLoading || scenario.error || !scenario.data) return <Loading query={scenario} />
-  return <Builder key={id} initial={scenario.data} />
+  return <ScenarioBuilder id={Number(useParams().id)} />
 }
 
-function Builder({ initial }: { initial: Scenario }) {
+/** The builder for one saved decision: its own page, or (with `pane`) the Copilot wizard pane. */
+export function ScenarioBuilder({ id, pane }: { id: number; pane?: BuilderPane }) {
+  const scenario = useQuery({ queryKey: ['dss', 'scenario', id], queryFn: () => dss.get(id), staleTime: Infinity })
+  if (scenario.isLoading || scenario.error || !scenario.data) return <Loading query={scenario} />
+  return <Builder key={id} initial={scenario.data} pane={pane} />
+}
+
+function Builder({ initial, pane }: { initial: Scenario; pane?: BuilderPane }) {
   const qc = useQueryClient()
   const id = initial.id
   const scenarioKey = useMemo(() => ['dss', 'scenario', id], [id])
@@ -74,7 +151,7 @@ function Builder({ initial }: { initial: Scenario }) {
   const [name, setName] = useState(initial.name)
   const [goal, setGoal] = useState(initial.goal)
   const [spec, setSpec] = useState<DssSpec>(initial.spec)
-  const [step, setStep] = useState<Step>('Goal')
+  const [step, setStep] = useState<Step>((pane?.step && STEP_BY_KEY[pane.step]) || 'Goal')
   const [saved, setSaved] = useState<Saved>('saved')
   const [saveError, setSaveError] = useState('')
   const [last, setLast] = useState(JSON.stringify({ name: initial.name, goal: initial.goal, spec: initial.spec }))
@@ -135,20 +212,46 @@ function Builder({ initial }: { initial: Scenario }) {
     placeholderData: (p) => p,
   })
 
+  // the Copilot asks for a step
+  useEffect(() => {
+    const want = pane?.step && STEP_BY_KEY[pane.step]
+    if (want) setStep(want)
+  }, [pane?.step, pane?.rev])
+
+  // tell the Copilot what the user is looking at
+  const context = useMemo(() => (pane ? JSON.stringify(wizardContext({ id, name, goal, kind: initial.resource_kind, step, spec, judgments: live.judgments, preview: preview.data })) : ''), [pane, id, name, goal, initial.resource_kind, step, spec, live.judgments, preview.data])
+  const onContext = pane?.onContext
+  useEffect(() => {
+    if (context && onContext) onContext(JSON.parse(context) as Record<string, unknown>)
+  }, [context, onContext])
+
   const idx = STEPS.indexOf(step)
+  const status = (
+    <span className={cn('text-xs', saved === 'error' ? 'text-destructive' : 'text-muted-foreground')} role="status">
+      {saved === 'saving' || dirty ? 'Saving…' : saved === 'error' ? `Not saved: ${saveError}` : 'All changes saved'}
+    </span>
+  )
   return (
     <div className="space-y-4">
-      <Link to="/dss" className="text-muted-foreground inline-flex items-center gap-1 text-sm hover:underline">
-        <IconArrowLeft size={14} /> All decisions
-      </Link>
-      <PageHeader title={name || 'Untitled decision'} subtitle={goal || undefined}>
-        <div className="flex items-center gap-2 text-xs">
+      {pane ? (
+        <div className="flex flex-wrap items-center gap-2">
+          <h2 className="min-w-0 flex-1 truncate text-base font-semibold">{name || 'Untitled decision'}</h2>
           <Badge variant="outline">{initial.resource_kind}</Badge>
-          <span className={cn(saved === 'error' ? 'text-destructive' : 'text-muted-foreground')} role="status">
-            {saved === 'saving' || dirty ? 'Saving…' : saved === 'error' ? `Not saved: ${saveError}` : 'All changes saved'}
-          </span>
+          {status}
         </div>
-      </PageHeader>
+      ) : (
+        <>
+          <Link to="/dss" className="text-muted-foreground inline-flex items-center gap-1 text-sm hover:underline">
+            <IconArrowLeft size={14} /> All decisions
+          </Link>
+          <PageHeader title={name || 'Untitled decision'} subtitle={goal || undefined}>
+            <div className="flex items-center gap-2 text-xs">
+              <Badge variant="outline">{initial.resource_kind}</Badge>
+              {status}
+            </div>
+          </PageHeader>
+        </>
+      )}
 
       <nav className="flex flex-wrap gap-1" aria-label="Steps">
         {STEPS.map((s, i) => (
@@ -156,6 +259,11 @@ function Builder({ initial }: { initial: Scenario }) {
             {i + 1}. {s}
           </Button>
         ))}
+        {pane && (
+          <Button size="sm" variant="ghost" className="ml-auto" onClick={() => pane.onAsk(`I am on the "${step}" step of my decision. Explain what it is for and what I should do here.`)}>
+            <IconSparkles /> Ask Copilot
+          </Button>
+        )}
       </nav>
 
       {step === 'Goal' && (
@@ -181,8 +289,22 @@ function Builder({ initial }: { initial: Scenario }) {
       )}
 
       {step === 'Alternatives' && <AlternativesStep spec={spec} update={update} cat={cat.data} />}
+      {step === 'Criteria' && pane && (
+        <ProposedCriteria
+          changes={pane.criteriaChanges}
+          warning={proposalWarning(spec, live.judgments, pane.criteriaChanges)}
+          onAccept={() => {
+            const w = proposalWarning(spec, live.judgments, pane.criteriaChanges)
+            if (w && !window.confirm(w)) return
+            update((s) => applyCriteriaChanges(s, pane.criteriaChanges))
+            pane.onCriteriaChanges([])
+          }}
+          onReject={() => pane.onCriteriaChanges([])}
+          onRejectOne={(i) => pane.onCriteriaChanges(pane.criteriaChanges.filter((_, k) => k !== i))}
+        />
+      )}
       {step === 'Criteria' && <CriteriaStep spec={spec} update={update} cat={cat.data} judgments={live.judgments} />}
-      {step === 'Judgments' && <JudgmentsStep scenario={{ ...live, spec }} preview={preview.data} error={preview.error?.message} aiEnabled={aiEnabled} />}
+      {step === 'Judgments' && <JudgmentsStep scenario={{ ...live, spec }} preview={preview.data} error={preview.error?.message} aiEnabled={aiEnabled} pane={pane} />}
       {step === 'Method' && <MethodStep spec={spec} onChange={(s) => update(() => s)} />}
       {step === 'Results' && <ResultsStep labels={Object.fromEntries(spec.alternatives.map((a) => [a.id, a.label]))} scenarioId={id} aiEnabled={aiEnabled} beforeRun={flush} dirty={dirty} />}
 
@@ -196,6 +318,16 @@ function Builder({ initial }: { initial: Scenario }) {
       </div>
     </div>
   )
+}
+
+/** What accepting the proposals would remove: an existing criterion that gets sub-criteria turns into a group and loses its values and its judgments on the alternatives. */
+function proposalWarning(spec: DssSpec, judgments: Judgment[], changes: CriteriaChange[]): string | undefined {
+  const turning = [...new Set(changes.map((c) => c.parent_id).filter((id): id is string => !!id))]
+    .map((id) => spec.criteria.find((c) => c.id === id))
+    .filter((c): c is Criterion => !!c && !isGroup(spec.criteria, c.id))
+    .filter((c) => isMeasured(c) || judgments.some((j) => j.scope === c.id))
+  if (turning.length === 0) return undefined
+  return `Adding these makes ${turning.map((c) => `"${c.label}"`).join(', ')} a group. A group is not compared on the alternatives itself, so its measured values and its judgments on the alternatives are removed. Continue?`
 }
 
 // ---------------------------------------------------------------- alternatives
@@ -494,9 +626,14 @@ function SubForm({ parentLabel, onAdd, onCancel }: { parentLabel: string; onAdd:
 
 // ---------------------------------------------------------------- judgments
 
-function JudgmentsStep({ scenario, preview, error, aiEnabled }: { scenario: Scenario; preview?: DssResult; error?: string; aiEnabled: boolean }) {
+function JudgmentsStep({ scenario, preview, error, aiEnabled, pane }: { scenario: Scenario; preview?: DssResult; error?: string; aiEnabled: boolean; pane?: BuilderPane }) {
   const { spec } = scenario
   const [scope, setScope] = useState(CRITERIA_SCOPE)
+  // new Copilot suggestions: show the group they are for
+  const firstSuggested = pane?.suggestions[0]?.scope
+  useEffect(() => {
+    if (firstSuggested) setScope(firstSuggested)
+  }, [firstSuggested, pane?.suggestionsRev])
   const scopes = judgmentScopes(spec)
   const info = scopes.find((s) => s.id === scope) ?? scopes[0]
   const current = info.id
@@ -565,7 +702,7 @@ function JudgmentsStep({ scenario, preview, error, aiEnabled }: { scenario: Scen
           </div>
         </div>
         {error && <p className="text-destructive text-sm">Cannot evaluate yet: {error}</p>}
-        <PairwiseEditor key={current} scenario={scenario} scope={current} items={info.items} trace={traceFor(info)} measured={measured} aiEnabled={aiEnabled} note={note} />
+        <PairwiseEditor key={current} scenario={scenario} scope={current} scopeLabel={info.id === CRITERIA_SCOPE ? 'the main criteria' : info.label} items={info.items} trace={traceFor(info)} measured={measured} aiEnabled={aiEnabled} note={note} suggestions={pane?.suggestions} onSuggestions={pane?.onSuggestions} onAsk={pane?.onAsk} />
       </CardContent>
     </Card>
   )

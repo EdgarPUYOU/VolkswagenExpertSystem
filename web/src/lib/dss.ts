@@ -305,8 +305,29 @@ export interface CreateRequest {
   items?: string[]
   metrics?: string[]
   /** Criteria of the user's own, judged by pairwise comparison, added next to the measured ones. */
-  criteria?: { label: string; direction: 'benefit' | 'cost' }[]
+  criteria?: { label: string; direction: 'benefit' | 'cost'; parent?: string | null }[]
   spec?: DssSpec
+}
+
+/** A decision being set up in the Copilot wizard. `data` is the wizard's own draft. */
+export interface Draft {
+  id: number
+  conversation_id: string | null
+  data: Record<string, unknown>
+  /** Set once the draft became a saved decision. */
+  scenario_id: number | null
+  updated_at: string
+}
+
+/** A criterion the Copilot proposes, for the user to accept or reject. */
+export interface CriteriaChange {
+  label: string
+  direction: 'benefit' | 'cost'
+  /** Label of the criterion it goes under (an existing one, or one earlier in the same list). */
+  parent?: string | null
+  /** Id of that parent when it is a criterion of a saved decision. */
+  parent_id?: string | null
+  reason?: string
 }
 
 export interface AiSuggest {
@@ -350,6 +371,9 @@ export const dss = {
   runs: (id: number) => call<RunSummary[]>(`/api/dss/scenarios/${id}/runs`),
   getRun: (id: number) => call<Run>(`/api/dss/runs/${id}`),
   markFinal: (id: number, is_final: boolean) => call<{ id: number; is_final: boolean }>(`/api/dss/runs/${id}/final`, send('POST', { is_final })),
+  draftFind: (conversationId: string) => call<Draft | null>(`/api/dss/drafts?${new URLSearchParams({ conversation_id: conversationId })}`),
+  draftCreate: (conversation_id: string | null, data: Record<string, unknown>) => call<Draft>('/api/dss/drafts', send('POST', { conversation_id, data })),
+  draftPut: (id: number, patch: { data?: Record<string, unknown>; scenario_id?: number }) => call<Draft>(`/api/dss/drafts/${id}`, send('PUT', patch)),
   aiStatus: () => call<{ enabled: boolean }>('/api/dss/ai/status'),
   aiSuggest: (goal: string, resource_kind: string) => call<AiSuggest>('/api/dss/ai/suggest', send('POST', { goal, resource_kind })),
   aiJudge: (scenario_id: number, scope: string) =>

@@ -37,6 +37,10 @@ export function sentence(a: string, b: string, value: number): string {
   return step > 0 ? `${a} is ${WORD[step]} ${b}` : `${b} is ${WORD[-step]} ${a}`
 }
 
+/** A judgment waiting for the user's yes. `ext` marks a suggestion that lives in the parent (the Copilot's). */
+type Draft = Judgment & { ext?: boolean }
+const plain = ({ ext: _ext, ...j }: Draft): Judgment => j
+
 const UNSET = 'unset'
 const CUSTOM = 'custom'
 
@@ -90,6 +94,10 @@ export function PairwiseEditor({
   measured,
   aiEnabled,
   note,
+  scopeLabel = 'these pairs',
+  suggestions,
+  onSuggestions,
+  onAsk,
 }: {
   scenario: Scenario
   scope: string
@@ -99,6 +107,13 @@ export function PairwiseEditor({
   measured?: boolean
   aiEnabled: boolean
   note?: string
+  /** Name of this group, used when asking the Copilot. */
+  scopeLabel?: string
+  /** Values the Copilot recommends, for any scope. Drafts until the user accepts, edits or rejects each. */
+  suggestions?: Judgment[]
+  onSuggestions?: (next: Judgment[]) => void
+  /** Ask the Copilot (in the chat next to the wizard) to recommend values for this group. */
+  onAsk?: (text: string) => void
 }) {
   const qc = useQueryClient()
   const key = ['dss', 'scenario', scenario.id]
@@ -109,11 +124,17 @@ export function PairwiseEditor({
     onSuccess: (_r, { i, j }) =>
       setJs(scenario.judgments.filter((x) => !(x.scope === scope && ((x.i === i && x.j === j) || (x.i === j && x.j === i))))),
   })
-  const [drafts, setDrafts] = useState<Judgment[]>([])
+  const [local, setLocal] = useState<Draft[]>([])
   const draw = useMutation({
     mutationFn: () => dss.aiJudge(scenario.id, scope),
-    onSuccess: (r) => setDrafts(r.judgments),
+    onSuccess: (r) => setLocal(r.judgments),
   })
+  // drafts are the Copilot's suggestions for this group followed by the AI button's; the first ones live with the parent
+  const drafts: Draft[] = [...(suggestions ?? []).filter((x) => x.scope === scope).map((x) => ({ ...x, ext: true })), ...local]
+  const setDrafts = (next: Draft[]) => {
+    setLocal(next.filter((d) => !d.ext))
+    onSuggestions?.([...(suggestions ?? []).filter((x) => x.scope !== scope), ...next.filter((d) => d.ext).map(plain)])
+  }
 
   const js = scenario.judgments
   const n = items.length
@@ -167,6 +188,11 @@ export function PairwiseEditor({
             <IconSparkles /> {draw.isPending ? 'Thinking…' : 'AI suggest judgments'}
           </Button>
         )}
+        {onAsk && (
+          <Button size="xs" variant="outline" onClick={() => onAsk(`Recommend pairwise values for "${scopeLabel}" and tell me why. I will accept or change them.`)}>
+            <IconSparkles /> Ask Copilot to recommend
+          </Button>
+        )}
         {(save.error || reset.error || draw.error) && <span className="text-destructive text-xs">{(save.error ?? reset.error ?? draw.error)?.message}</span>}
       </div>
 
@@ -182,12 +208,12 @@ export function PairwiseEditor({
       {drafts.length > 0 && (
         <div className="space-y-2 rounded-lg border border-dashed p-3">
           <div className="flex items-center justify-between gap-2">
-            <h4 className="text-sm font-semibold">AI draft judgments (not saved)</h4>
+            <h4 className="text-sm font-semibold">Suggested judgments (not saved)</h4>
             <div className="flex gap-1">
               <Button
                 size="xs"
                 onClick={() => {
-                  save.mutate(drafts)
+                  save.mutate(drafts.map(plain))
                   setDrafts([])
                 }}
               >
@@ -209,14 +235,14 @@ export function PairwiseEditor({
                   </div>
                   {d.note && <div className="text-muted-foreground text-xs">{d.note}</div>}
                 </div>
-                <StepSelect a={a} b={b} value={d.value} unsetLabel="-" onPick={(v) => v !== undefined && setDrafts(drafts.map((x, y) => (y === k ? { ...x, value: v, source: 'manual' } : x)))} />
+                <StepSelect a={a} b={b} value={d.value} unsetLabel="-" onPick={(v) => v !== undefined && setDrafts(drafts.map((x, y) => (y === k ? { ...x, value: v, source: 'manual' as const } : x)))} />
                 <div className="flex gap-1">
                   <Button
                     size="icon-sm"
                     variant="outline"
                     aria-label="Accept"
                     onClick={() => {
-                      save.mutate([d])
+                      save.mutate([plain(d)])
                       setDrafts(drafts.filter((_, y) => y !== k))
                     }}
                   >
