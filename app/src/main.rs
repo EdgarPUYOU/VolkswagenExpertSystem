@@ -1,5 +1,6 @@
 mod auth;
 mod bench;
+mod chat_history;
 mod config;
 mod db;
 mod facts;
