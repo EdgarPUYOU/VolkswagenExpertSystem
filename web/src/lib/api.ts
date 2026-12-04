@@ -409,6 +409,8 @@ export type ChatStreamEvent =
   | { type: 'blocks'; blocks: ChatBlock[] }
   | { type: 'reset' }
   | { type: 'done'; reply: ChatReply }
+  /** Sent after `done`, once the compacted conversation is ready. */
+  | { type: 'summary'; summary: string }
   | { type: 'error'; message: string }
 
 export interface ChatStatus {

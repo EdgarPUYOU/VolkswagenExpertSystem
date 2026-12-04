@@ -509,7 +509,11 @@ async fn run_chat_stream(s: &AppState, req: &ChatRequest, tx: &tokio::sync::mpsc
         };
         match llm::answer_stream(backend, &s.llm, &cx, &req.message, &req.history, &today, &mut emit).await {
             Ok(reply) => {
-                let _ = tx.send(json!({ "type": "done", "reply": reply_json(s, req, &reply, true).await }));
+                // the answer is complete: release the chat now and send the (system-only) summary when it is ready
+                let _ = tx.send(json!({ "type": "done", "reply": json!(reply) }));
+                let previous = req.summary.as_deref().unwrap_or("");
+                let summary = llm::summarize(s.backend.as_deref(), &s.llm.model, previous, &req.message, &reply.text).await;
+                let _ = tx.send(json!({ "type": "summary", "summary": summary }));
                 return Ok(());
             }
             Err(e) => {
