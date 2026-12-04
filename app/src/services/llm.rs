@@ -30,6 +30,9 @@ const MAX_TURN_CHARS: usize = 2000;
 /// Tool data handed back to the model, in characters.
 const MAX_TOOL_CHARS: usize = 8000;
 const CALL_TIMEOUT: Duration = Duration::from_secs(60);
+/// Waits before each retry of a model call that failed in a way that may pass (a busy provider, a dropped connection).
+/// Two retries at most: a user who still sees an error presses Retry in the chat.
+const RETRY_DELAYS: [Duration; 2] = [Duration::from_millis(500), Duration::from_millis(1500)];
 
 pub struct Ctx<'a> {
     pub kg: &'a crate::kg::Kg,
@@ -78,6 +81,25 @@ pub trait ChatBackend: Sync {
     }
 }
 
+/// Whether a failed model call is worth repeating: rate limits, server errors, overload and dropped connections are;
+/// a rejected key, a bad request, a context that is too long and a call that already timed out are not (a timeout
+/// already cost its full wait, so the user decides whether to wait again).
+fn is_transient(error: &str) -> bool {
+    let e = error.to_lowercase();
+    const NEVER: &[&str] = &["401", "403", "unauthorized", "invalid api key", "incorrect api key", "authentication", "400", "invalid_request", "context length", "context_length", "maximum context", "did not answer within", "stopped sending"];
+    const MAYBE: &[&str] = &["429", "rate limit", "too many requests", "500", "502", "503", "504", "overloaded", "temporarily", "unavailable", "bad gateway", "gateway", "internal server error", "server error", "try again", "error sending request", "connection", "connect error", "reset by peer", "broken pipe", "unexpected eof", "error decoding response body"];
+    !NEVER.iter().any(|n| e.contains(n)) && MAYBE.iter().any(|m| e.contains(m))
+}
+
+/// How long to wait before attempt `attempt + 1`, or `None` to give up: the error has to be transient, and for a
+/// streamed call nothing may have been shown yet (a retry would repeat text the user already saw).
+fn retry_delay(attempt: usize, error: &str, text_already_streamed: bool) -> Option<Duration> {
+    if text_already_streamed || !is_transient(error) {
+        return None;
+    }
+    RETRY_DELAYS.get(attempt).copied()
+}
+
 pub struct SdkBackend {
     client: Client<OpenAIConfig>,
     reasoning_effort: Option<String>,
@@ -103,6 +125,49 @@ impl SdkBackend {
 
 impl ChatBackend for SdkBackend {
     async fn complete(&self, body: Value) -> Result<Value> {
+        let mut attempt = 0;
+        loop {
+            match self.complete_once(body.clone()).await {
+                Err(e) => match retry_delay(attempt, &e.to_string(), false) {
+                    Some(wait) => {
+                        tracing::warn!(error = %e, attempt = attempt + 1, "model call failed, retrying");
+                        tokio::time::sleep(wait).await;
+                        attempt += 1;
+                    }
+                    None => return Err(e),
+                },
+                ok => return ok,
+            }
+        }
+    }
+
+    async fn complete_stream(&self, body: Value, on_text: OnText<'_>) -> Result<Value> {
+        let mut attempt = 0;
+        let on_text = on_text;
+        loop {
+            let mut shown = false;
+            match self.stream_once(body.clone(), &mut |t: &str| {
+                shown = true;
+                on_text(t)
+            })
+            .await
+            {
+                Err(e) => match retry_delay(attempt, &e.to_string(), shown) {
+                    Some(wait) => {
+                        tracing::warn!(error = %e, attempt = attempt + 1, "model stream failed before any text, retrying");
+                        tokio::time::sleep(wait).await;
+                        attempt += 1;
+                    }
+                    None => return Err(e),
+                },
+                ok => return ok,
+            }
+        }
+    }
+}
+
+impl SdkBackend {
+    async fn complete_once(&self, body: Value) -> Result<Value> {
         let body = self.prepare(body);
         let chat = self.client.chat();
         match tokio::time::timeout(CALL_TIMEOUT, chat.create_byot::<Value, Value>(body)).await {
@@ -113,7 +178,7 @@ impl ChatBackend for SdkBackend {
         }
     }
 
-    async fn complete_stream(&self, body: Value, on_text: OnText<'_>) -> Result<Value> {
+    async fn stream_once(&self, body: Value, on_text: OnText<'_>) -> Result<Value> {
         let mut body = self.prepare(body);
         body["stream"] = json!(true);
         let chat = self.client.chat();
@@ -683,6 +748,26 @@ mod tests {
         .unwrap();
         assert_eq!(r.text, "Rubber costs more.");
         assert_eq!(seen, vec!["tool:run_scenario", "blocks:true", "text:Rubber costs more."]);
+    }
+
+    #[test]
+    fn only_failures_that_may_pass_are_retried() {
+        for e in ["model API error: 429 Too Many Requests", "model API error: error sending request for url", "model API error: 503 Service Unavailable", "model API error: the server is overloaded, try again", "model API error: connection reset by peer", "model API error: 502 Bad Gateway"] {
+            assert!(is_transient(e), "{e}");
+        }
+        for e in ["model API error: 401 Unauthorized, invalid api key", "model API error: 400 invalid_request_error", "model API error: maximum context length exceeded", "model API did not answer within 60 seconds", "model API stopped sending for 60 seconds", "model API error: 403 forbidden", "something else entirely"] {
+            assert!(!is_transient(e), "{e}");
+        }
+    }
+
+    #[test]
+    fn retries_are_limited_back_off_and_never_repeat_text_the_user_saw() {
+        let busy = "model API error: 503 Service Unavailable";
+        assert_eq!(retry_delay(0, busy, false), Some(Duration::from_millis(500)));
+        assert_eq!(retry_delay(1, busy, false), Some(Duration::from_millis(1500)));
+        assert_eq!(retry_delay(2, busy, false), None, "two retries at most");
+        assert_eq!(retry_delay(0, busy, true), None, "text was already streamed");
+        assert_eq!(retry_delay(0, "model API error: 401 Unauthorized", false), None);
     }
 
     #[tokio::test]

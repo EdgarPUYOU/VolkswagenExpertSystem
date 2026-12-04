@@ -399,6 +399,8 @@ export interface ChatReply {
   planner: string
   /** The conversation so far, compacted, including this exchange. Send it back with the next question. */
   summary?: string
+  /** The model could not be reached, so the keyword planner answered; the chat can offer to try the model again. */
+  degraded?: boolean
 }
 
 export type ChatStreamEvent =
@@ -433,6 +435,8 @@ export interface StoredMessage {
   error?: boolean
   /** After an assistant answer: the conversation so far, compacted. */
   summary?: string | null
+  /** Runtime only: answered by keyword matching because the model failed. Offers a retry. */
+  degraded?: boolean
 }
 
 export interface ConversationDoc extends Conversation {

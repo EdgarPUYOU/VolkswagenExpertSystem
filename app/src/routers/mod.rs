@@ -433,11 +433,20 @@ async fn dashboard(State(s): State<AppState>) -> ApiResult {
 /// The reply as JSON with the running summary added: the earlier summary compacted together with this exchange.
 /// `use_model` is false for a keyword-planner reply, which gets the rule summary without another model call.
 async fn reply_json(s: &AppState, req: &ChatRequest, reply: &chat::Reply, use_model: bool) -> Value {
+    reply_json_with(s, req, reply, use_model, false).await
+}
+
+/// Like `reply_json`; `degraded` marks an answer from the keyword planner because the model call failed, so the web
+/// app can offer to try the model again.
+async fn reply_json_with(s: &AppState, req: &ChatRequest, reply: &chat::Reply, use_model: bool, degraded: bool) -> Value {
     let previous = req.summary.as_deref().unwrap_or("");
     let backend = if use_model { s.backend.as_deref() } else { None };
     let summary = llm::summarize(backend, &s.llm.model, previous, &req.message, &reply.text).await;
     let mut v = json!(reply);
     v["summary"] = json!(summary);
+    if degraded {
+        v["degraded"] = json!(true);
+    }
     v
 }
 
@@ -459,7 +468,7 @@ async fn chat(State(s): State<AppState>, Json(req): Json<ChatRequest>) -> ApiRes
         }
         let mut reply = chat::plan(&s.kg, &snap, &md, &sd, &req.message, &today()).map_err(fail)?;
         reply.text = format!("The language model could not be reached, so this answer comes from keyword matching. {}", reply.text);
-        return Ok(Json(reply_json(&s, &req, &reply, false).await));
+        return Ok(Json(reply_json_with(&s, &req, &reply, false, true).await));
     }
     let reply = chat::plan(&s.kg, &snap, &md, &sd, &req.message, &today()).map_err(fail)?;
     Ok(Json(reply_json(&s, &req, &reply, false).await))
@@ -514,7 +523,7 @@ async fn run_chat_stream(s: &AppState, req: &ChatRequest, tx: &tokio::sync::mpsc
     if let Some(n) = note {
         reply.text = format!("{n}{}", reply.text);
     }
-    let _ = tx.send(json!({ "type": "done", "reply": reply_json(s, req, &reply, false).await }));
+    let _ = tx.send(json!({ "type": "done", "reply": reply_json_with(s, req, &reply, false, note.is_some()).await }));
     Ok(())
 }
 
