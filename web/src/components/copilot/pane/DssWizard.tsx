@@ -7,6 +7,7 @@ import { Select } from '@/components/ui/select'
 import { Textarea } from '@/components/ui/textarea'
 import { dss, slug, type Alternative, type CriteriaChange, type DssSpec, type Judgment } from '@/lib/dss'
 import { cn } from '@/lib/utils'
+import { OptionCards } from '@/pages/dss/OptionCards'
 import { OwnCriteria, parentsFirst, type OwnCriterion } from '@/pages/dss/OwnCriteria'
 import { ScenarioBuilder, type BuilderPane } from '@/pages/dss/DssBuilder'
 import { ProposedCriteria } from './ProposedCriteria'
@@ -325,10 +326,7 @@ function DraftSteps({
         <section className="space-y-3">
           <p className="text-muted-foreground text-sm">The options being compared. At least two.</p>
           {manual ? (
-            <label className="flex flex-col gap-1 text-xs">
-              <span className="text-muted-foreground">One option per line</span>
-              <Textarea rows={6} value={draft.manualAlts} onChange={(e) => set({ manualAlts: e.target.value })} />
-            </label>
+            <OptionCards value={draft.manualAlts} onChange={(manualAlts) => set({ manualAlts })} />
           ) : (
             <>
               {cat.isLoading && <p className="text-muted-foreground text-sm">Loading options…</p>}
@@ -341,9 +339,9 @@ function DraftSteps({
                       {draft.items.length === cat.data.items.length ? 'none' : 'all'}
                     </button>
                   </legend>
-                  <div className="max-h-72 space-y-1 overflow-y-auto">
+                  <div className="max-h-96 space-y-2 overflow-y-auto">
                     {cat.data.items.map((i) => (
-                      <label key={i.id} className="flex items-center gap-2 text-sm">
+                      <label key={i.id} className={cn('flex cursor-pointer items-center gap-3 rounded-xl border p-3 text-sm', draft.items.includes(i.id) ? 'border-primary bg-primary/5' : 'bg-card hover:bg-muted/50')}>
                         <input type="checkbox" checked={draft.items.includes(i.id)} onChange={() => toggle('items', i.id)} />
                         {i.label}
                       </label>

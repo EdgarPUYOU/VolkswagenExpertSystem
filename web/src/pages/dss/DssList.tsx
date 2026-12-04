@@ -10,6 +10,7 @@ import { Input } from '@/components/ui/input'
 import { Select } from '@/components/ui/select'
 import { Textarea } from '@/components/ui/textarea'
 import { dss, slug, type Alternative, type DssSpec } from '@/lib/dss'
+import { OptionCards } from './OptionCards'
 import { OwnCriteria, parentsFirst, type OwnCriterion } from './OwnCriteria'
 
 const MANUAL = 'custom'
@@ -167,10 +168,10 @@ function NewDecision() {
         </div>
 
         {manual ? (
-          <label className="flex flex-col gap-1 text-xs">
-            <span className="text-muted-foreground">Alternatives, one per line (at least 2)</span>
-            <Textarea rows={5} value={manualAlts} onChange={(e) => setManualAlts(e.target.value)} />
-          </label>
+          <div className="space-y-1">
+            <div className="text-muted-foreground text-xs">Alternatives (at least 2)</div>
+            <OptionCards value={manualAlts} onChange={setManualAlts} />
+          </div>
         ) : (
           <>
             {cat.isLoading && <p className="text-muted-foreground text-sm">Loading resources…</p>}
