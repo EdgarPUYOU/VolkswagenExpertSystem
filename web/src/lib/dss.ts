@@ -367,7 +367,8 @@ export const dss = {
   deleteJudgment: (id: number, scope: string, i: string, j: string) =>
     call<{ deleted: boolean }>(`/api/dss/scenarios/${id}/judgments?${new URLSearchParams({ scope, i, j })}`, send('DELETE')),
   preview: (spec: DssSpec, judgments: Judgment[]) => call<DssResult>('/api/dss/preview', send('POST', { spec, judgments })),
-  run: (id: number, label?: string) => call<Run>(`/api/dss/scenarios/${id}/run`, send('POST', { label: label || null })),
+  /** `criteria` are the ids to calculate on; left out, every criterion is used. */
+  run: (id: number, label?: string, criteria?: string[]) => call<Run>(`/api/dss/scenarios/${id}/run`, send('POST', { label: label || null, criteria })),
   runs: (id: number) => call<RunSummary[]>(`/api/dss/scenarios/${id}/runs`),
   getRun: (id: number) => call<Run>(`/api/dss/runs/${id}`),
   markFinal: (id: number, is_final: boolean) => call<{ id: number; is_final: boolean }>(`/api/dss/runs/${id}/final`, send('POST', { is_final })),

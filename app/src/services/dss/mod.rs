@@ -93,6 +93,46 @@ impl DssSpec {
         (0..self.criteria.len()).filter(|i| !self.is_group(&self.criteria[*i].id)).collect()
     }
 
+    /// The spec and judgments of a run that calculates on only the `selected` criteria.
+    /// Selecting a group selects every leaf below it. A group stays only while one of its leaves does,
+    /// so the kept criteria are the selected leaves and their ancestors. Judgments that compare anything
+    /// removed are dropped, and typed-in weights or ranks are cut to the kept criteria.
+    pub fn restrict(&self, selected: &[String], judgments: &[Judgment]) -> anyhow::Result<(DssSpec, Vec<Judgment>)> {
+        use crate::services::finance::bad;
+        if let Some(unknown) = selected.iter().find(|s| !self.criteria.iter().any(|c| &c.id == *s)) {
+            return bad(format!("'{unknown}' is not a criterion of this decision"));
+        }
+        let mut keep: std::collections::BTreeSet<String> = Default::default();
+        for i in self.leaves() {
+            let mut at = Some(self.criteria[i].id.as_str());
+            let mut chosen = false;
+            while let Some(id) = at {
+                chosen |= selected.iter().any(|s| s == id);
+                at = self.criteria.iter().find(|c| c.id == id).and_then(|c| c.parent.as_deref());
+            }
+            if !chosen {
+                continue;
+            }
+            let mut at = Some(self.criteria[i].id.clone());
+            while let Some(id) = at {
+                at = self.criteria.iter().find(|c| c.id == id).and_then(|c| c.parent.clone());
+                keep.insert(id);
+            }
+        }
+        if keep.is_empty() {
+            return bad("select at least one criterion to calculate");
+        }
+        let mut spec = self.clone();
+        spec.criteria.retain(|c| keep.contains(&c.id));
+        spec.weighting = restrict_weighting(&spec.weighting, &keep);
+        let js = judgments
+            .iter()
+            .filter(|j| spec.scope_items(&j.scope).is_some_and(|items| items.iter().any(|(id, _)| *id == j.i) && items.iter().any(|(id, _)| *id == j.j)))
+            .cloned()
+            .collect();
+        Ok((spec, js))
+    }
+
     pub fn scope_of(parent: Option<&str>) -> String {
         match parent {
             None => CRITERIA_SCOPE.to_string(),
@@ -131,6 +171,30 @@ pub enum WeightingSpec {
     /// `alpha * subjective + (1 - alpha) * objective`. `subjective` is ahp, direct or rank;
     /// `objective` is entropy or critic.
     Hybrid { subjective: Box<WeightingSpec>, objective: Box<WeightingSpec>, alpha: f64 },
+}
+
+fn restrict_weighting(w: &WeightingSpec, keep: &std::collections::BTreeSet<String>) -> WeightingSpec {
+    match w {
+        WeightingSpec::Direct { weights } => WeightingSpec::Direct { weights: weights.iter().filter(|(k, _)| keep.contains(*k)).map(|(k, v)| (k.clone(), *v)).collect() },
+        WeightingSpec::Rank { scheme, ranks } => {
+            // close the gaps a removed criterion leaves, keeping the order
+            let mut kept: Vec<(&String, &usize)> = ranks.iter().filter(|(k, _)| keep.contains(*k)).collect();
+            kept.sort_by_key(|(k, r)| (**r, (*k).clone()));
+            let mut dense = BTreeMap::new();
+            let mut n = 0;
+            let mut last = None;
+            for (k, r) in kept {
+                if last != Some(*r) {
+                    n += 1;
+                    last = Some(*r);
+                }
+                dense.insert(k.clone(), n);
+            }
+            WeightingSpec::Rank { scheme: *scheme, ranks: dense }
+        }
+        WeightingSpec::Hybrid { subjective, objective, alpha } => WeightingSpec::Hybrid { subjective: Box::new(restrict_weighting(subjective, keep)), objective: objective.clone(), alpha: *alpha },
+        other => other.clone(),
+    }
 }
 
 impl Default for WeightingSpec {

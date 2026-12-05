@@ -230,15 +230,21 @@ pub fn delete_judgment(conn: &Connection, id: i64, scope: &str, i: &str, j: &str
     Ok(n > 0)
 }
 
-pub fn run(conn: &Connection, id: i64, label: Option<&str>) -> Result<Run> {
+/// Run a scenario. `criteria` (ids) limits the calculation to those criteria; None uses all of them.
+/// The run keeps the spec and judgments it actually used, so it explains itself later.
+pub fn run(conn: &Connection, id: i64, label: Option<&str>, criteria: Option<&[String]>) -> Result<Run> {
     let Some(sc) = get(conn, id)? else {
         return bad("scenario not found");
     };
-    let result = engine::evaluate(&sc.spec, &sc.judgments)?;
+    let (spec, judgments) = match criteria {
+        Some(sel) => sc.spec.restrict(sel, &sc.judgments)?,
+        None => (sc.spec, sc.judgments),
+    };
+    let result = engine::evaluate(&spec, &judgments)?;
     let winner = result.ranking[0].id.clone();
     conn.execute(
         "INSERT INTO dss_runs (scenario_id, label, spec_json, judgments_json, result_json, winner) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        params![id, label, json(&sc.spec)?, json(&sc.judgments)?, json(&result)?, winner],
+        params![id, label, json(&spec)?, json(&judgments)?, json(&result)?, winner],
     )?;
     let run_id = conn.last_insert_rowid();
     Ok(get_run(conn, run_id)?.context("run vanished after insert")?)
@@ -446,7 +452,7 @@ mod tests {
         let c = db();
         let id = create(&c, &new("A")).unwrap();
         put_judgments(&c, id, &[j("criteria", "price", "fit", 3.0)]).unwrap();
-        run(&c, id, None).unwrap();
+        run(&c, id, None, None).unwrap();
         assert!(delete(&c, id).unwrap());
         assert!(!delete(&c, id).unwrap());
         for t in ["dss_judgments", "dss_runs"] {
@@ -460,7 +466,7 @@ mod tests {
         let c = db();
         let id = create(&c, &new("A")).unwrap();
         put_judgments(&c, id, &[j("criteria", "price", "fit", 3.0), j("fit", "x", "y", 5.0)]).unwrap();
-        let r = run(&c, id, Some("first pass")).unwrap();
+        let r = run(&c, id, Some("first pass"), None).unwrap();
         assert_eq!(r.scenario_id, id);
         assert_eq!(r.summary.label.as_deref(), Some("first pass"));
         assert!(!r.summary.is_final);
@@ -478,9 +484,9 @@ mod tests {
         let c = db();
         let id = create(&c, &new("A")).unwrap();
         put_judgments(&c, id, &[j("criteria", "price", "fit", 3.0)]).unwrap();
-        let first = run(&c, id, None).unwrap();
+        let first = run(&c, id, None, None).unwrap();
         put_judgments(&c, id, &[j("criteria", "price", "fit", 1.0 / 3.0)]).unwrap();
-        let second = run(&c, id, None).unwrap();
+        let second = run(&c, id, None, None).unwrap();
         assert!((first.result.criteria[0].weight - 0.75).abs() < 1e-9);
         assert!((second.result.criteria[0].weight - 0.25).abs() < 1e-9);
         let again = get_run(&c, first.summary.id).unwrap().unwrap();
@@ -492,8 +498,8 @@ mod tests {
     fn every_run_is_kept_newest_first() {
         let c = db();
         let id = create(&c, &new("A")).unwrap();
-        let a = run(&c, id, None).unwrap().summary.id;
-        let b = run(&c, id, None).unwrap().summary.id;
+        let a = run(&c, id, None, None).unwrap().summary.id;
+        let b = run(&c, id, None, None).unwrap().summary.id;
         assert_eq!(runs(&c, id).unwrap().iter().map(|r| r.id).collect::<Vec<_>>(), vec![b, a]);
         assert_eq!(list(&c).unwrap()[0].runs, 2);
     }
@@ -563,7 +569,7 @@ mod tests {
         n.spec.weighting = WeightingSpec::Ahp;
         let id = create(&c, &n).unwrap();
         put_judgments(&c, id, &[j("criteria", "cost", "fit", 3.0), j("sub:cost", "price", "upkeep", 2.0), j("fit", "x", "y", 3.0)]).unwrap();
-        let r = run(&c, id, None).unwrap();
+        let r = run(&c, id, None, None).unwrap();
         assert_eq!(r.result.hierarchy.len(), 4);
         let back = get_run(&c, r.summary.id).unwrap().unwrap();
         assert_eq!(back.result.hierarchy.iter().find(|n| n.id == "price").unwrap().depth, 1);
@@ -571,11 +577,47 @@ mod tests {
     }
 
     #[test]
+    fn a_run_can_calculate_on_chosen_criteria_only() {
+        let c = db();
+        let id = create(&c, &new("A")).unwrap();
+        put_judgments(&c, id, &[j("criteria", "price", "fit", 3.0), j("fit", "x", "y", 5.0)]).unwrap();
+        let all = run(&c, id, None, None).unwrap();
+        assert_eq!(all.spec.criteria.len(), 2);
+        let only = run(&c, id, None, Some(&["fit".to_string()])).unwrap();
+        assert_eq!(only.spec.criteria.iter().map(|x| x.id.as_str()).collect::<Vec<_>>(), vec!["fit"]);
+        assert_eq!(only.result.criteria.len(), 1);
+        assert!((only.result.criteria[0].weight - 1.0).abs() < 1e-9);
+        assert!(only.judgments.iter().all(|x| x.scope != "criteria"), "the comparison with price is dropped");
+        assert_eq!(only.result.ranking[0].id, "x", "fit alone favours x");
+        assert_eq!(get(&c, id).unwrap().unwrap().spec.criteria.len(), 2, "the scenario keeps all its criteria");
+        assert!(run(&c, id, None, Some(&[])).is_err(), "nothing selected");
+        assert!(run(&c, id, None, Some(&["ghost".to_string()])).is_err());
+        assert_eq!(runs(&c, id).unwrap().len(), 2, "failed runs are not stored");
+    }
+
+    #[test]
+    fn a_group_stays_only_while_a_leaf_below_it_is_selected() {
+        let c = db();
+        let mut n = new("T");
+        n.spec = tree_spec();
+        let id = create(&c, &n).unwrap();
+        put_judgments(&c, id, &[j("criteria", "cost", "fit", 3.0), j("sub:cost", "price", "upkeep", 2.0), j("fit", "x", "y", 3.0)]).unwrap();
+        let one_leaf = run(&c, id, None, Some(&["price".to_string(), "fit".to_string()])).unwrap();
+        let ids: Vec<&str> = one_leaf.spec.criteria.iter().map(|x| x.id.as_str()).collect();
+        assert_eq!(ids, vec!["cost", "price", "fit"]);
+        assert!(one_leaf.judgments.iter().all(|x| x.scope != "sub:cost"), "price alone has nothing to be compared with");
+        // choosing a group takes every leaf below it
+        let group = run(&c, id, None, Some(&["cost".to_string()])).unwrap();
+        assert_eq!(group.spec.criteria.len(), 3);
+        assert!(group.spec.criteria.iter().all(|x| x.id != "fit"));
+    }
+
+    #[test]
     fn the_list_names_the_winner_by_label_from_the_run_that_chose_it() {
         let c = db();
         let id = create(&c, &new("A")).unwrap();
         assert!(list(&c).unwrap()[0].winner_label.is_none());
-        let r = run(&c, id, None).unwrap();
+        let r = run(&c, id, None, None).unwrap();
         let want = r.result.ranking[0].label.clone();
         assert_ne!(want, r.summary.winner, "label differs from id in this fixture");
         assert_eq!(list(&c).unwrap()[0].winner_label.as_deref(), Some(want.as_str()));
@@ -594,8 +636,8 @@ mod tests {
         let mut n = new("A");
         n.spec.alternatives.truncate(1);
         let id = create(&c, &n).unwrap();
-        assert!(run(&c, id, None).is_err());
-        assert!(run(&c, 999, None).is_err());
+        assert!(run(&c, id, None, None).is_err());
+        assert!(run(&c, 999, None, None).is_err());
         assert!(runs(&c, id).unwrap().is_empty(), "failed runs are not stored");
     }
 
@@ -603,8 +645,8 @@ mod tests {
     fn only_one_run_per_scenario_can_be_final() {
         let c = db();
         let id = create(&c, &new("A")).unwrap();
-        let a = run(&c, id, None).unwrap().summary.id;
-        let b = run(&c, id, None).unwrap().summary.id;
+        let a = run(&c, id, None, None).unwrap().summary.id;
+        let b = run(&c, id, None, None).unwrap().summary.id;
         assert!(mark_final(&c, a, true).unwrap());
         assert!(mark_final(&c, b, true).unwrap());
         let rs = runs(&c, id).unwrap();

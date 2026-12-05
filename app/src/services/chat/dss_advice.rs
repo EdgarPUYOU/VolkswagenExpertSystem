@@ -927,9 +927,9 @@ mod tests {
         let id = make(&conn, &snap, &md);
         let none = call(Some(&conn), &snap, &md, "get_runs", &json!({ "scenario_id": id })).unwrap();
         assert!(none.summary.contains("not been run"), "{}", none.summary);
-        let r1 = store::run(&conn, id, Some("first pass")).unwrap().summary.id;
+        let r1 = store::run(&conn, id, Some("first pass"), None).unwrap().summary.id;
         super::super::dss_tools::call(Some(&conn), &snap, &md, "set_judgments", &json!({ "scenario_id": id, "judgments": [{ "i": "Annual spend", "j": "Lead time", "value": 5 }] })).unwrap();
-        let r2 = store::run(&conn, id, Some("after judging")).unwrap().summary.id;
+        let r2 = store::run(&conn, id, Some("after judging"), None).unwrap().summary.id;
         store::mark_final(&conn, r2, true).unwrap();
         let list = call(Some(&conn), &snap, &md, "get_runs", &json!({ "scenario_id": id })).unwrap();
         assert_eq!(list.data["runs"].as_array().unwrap().len(), 2);
