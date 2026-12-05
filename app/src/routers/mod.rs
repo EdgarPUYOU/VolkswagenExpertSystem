@@ -864,6 +864,8 @@ async fn dss_delete_judgment(State(s): State<AppState>, Path(id): Path<i64>, Que
 #[derive(Deserialize, Default)]
 struct RunBody {
     label: Option<String>,
+    /// Criterion ids to calculate on. Left out, every criterion is used.
+    criteria: Option<Vec<String>>,
 }
 
 async fn dss_run(State(s): State<AppState>, Path(id): Path<i64>, body: Option<Json<RunBody>>) -> ApiResult {
@@ -871,8 +873,8 @@ async fn dss_run(State(s): State<AppState>, Path(id): Path<i64>, body: Option<Js
     if dss::store::get(&conn, id).map_err(fail)?.is_none() {
         return Err(not_found("scenario", id));
     }
-    let label = body.and_then(|Json(b)| b.label);
-    Ok(Json(json!(dss::store::run(&conn, id, label.as_deref()).map_err(fail)?)))
+    let b = body.map(|Json(b)| b).unwrap_or_default();
+    Ok(Json(json!(dss::store::run(&conn, id, b.label.as_deref(), b.criteria.as_deref()).map_err(fail)?)))
 }
 
 async fn dss_runs(State(s): State<AppState>, Path(id): Path<i64>) -> ApiResult {

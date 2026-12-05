@@ -125,7 +125,7 @@ pub fn tools() -> Vec<Tool> {
         Tool {
             name: "run_decision",
             description: "Calculate a saved decision and keep the run. It can be called again any time (after new judgments or criteria) and every run is kept, so give each a short label. Returns the ranking, criteria weights, how stable the winner is and a link to the full working. Unjudged pairs count as equal, and the result says so. A run is not final until the user confirms it.",
-            input_schema: json!({ "type": "object", "properties": { "scenario_id": { "type": "integer" }, "label": { "type": "string", "description": "Optional name for the run." } }, "required": ["scenario_id"] }),
+            input_schema: json!({ "type": "object", "properties": { "scenario_id": { "type": "integer" }, "label": { "type": "string", "description": "Optional name for the run." }, "criteria": { "type": "array", "items": { "type": "string" }, "description": "Optional: names of the criteria to calculate on. Naming a group takes every sub-criterion below it. Left out, every criterion is used. Criteria not named are left out of this run only; the decision keeps them." } }, "required": ["scenario_id"] }),
         },
         Tool {
             name: "mark_final_run",
@@ -627,13 +627,27 @@ fn set_judgments(conn: &Connection, args: &Value) -> Result<ToolOutput> {
 struct RunArgs {
     scenario_id: i64,
     label: Option<String>,
+    criteria: Option<Vec<String>>,
 }
 
 fn run(conn: &Connection, args: &Value) -> Result<ToolOutput> {
     let a: RunArgs = parse(args)?;
     let (sc, before) = state(conn, a.scenario_id)?;
     let unjudged: Vec<String> = groups(&sc.spec, &sc.judgments, &before).into_iter().filter(|g| g.judged < g.total).map(|g| format!("{} ({} of {})", g.title, g.judged, g.total)).collect();
-    let saved = store::run(conn, a.scenario_id, a.label.as_deref())?;
+    // the model names criteria by label; the engine wants ids
+    let picked = match &a.criteria {
+        None => None,
+        Some(names) => Some(
+            names
+                .iter()
+                .map(|n| match sc.spec.criteria.iter().find(|c| c.id == *n || c.label.eq_ignore_ascii_case(n.trim())) {
+                    Some(c) => Ok(c.id.clone()),
+                    None => bad(format!("no criterion called '{n}'. Known: {}", known(sc.spec.criteria.iter().map(|c| c.label.clone())))),
+                })
+                .collect::<Result<Vec<String>>>()?,
+        ),
+    };
+    let saved = store::run(conn, a.scenario_id, a.label.as_deref(), picked.as_deref())?;
     let r = &saved.result;
     let first = &r.ranking[0];
     let weights: Vec<String> = r.criteria.iter().map(|c| format!("{} {:.0}%", c.label, c.weight * 100.0)).collect();
@@ -851,6 +865,19 @@ mod tests {
         assert!(call(Some(&conn), &snap, &md, "set_judgments", &json!({ "scenario_id": 999, "judgments": [{ "i": "a", "j": "b", "value": 3 }] })).is_err());
         assert!(call(Some(&conn), &snap, &md, "set_judgments", &json!({ "scenario_id": id, "judgments": [] })).is_err());
         assert!(store::get(&conn, id).unwrap().unwrap().judgments.is_empty());
+    }
+
+    #[test]
+    fn a_run_can_name_the_criteria_to_calculate() {
+        let (conn, snap, md) = world();
+        let id = make(&conn, &snap, &md);
+        let out = call(Some(&conn), &snap, &md, "run_decision", &json!({ "scenario_id": id, "criteria": ["annual spend"] })).unwrap();
+        let run = store::get_run(&conn, out.data["run_id"].as_i64().unwrap()).unwrap().unwrap();
+        assert_eq!(run.spec.criteria.len(), 1);
+        assert_eq!(run.spec.criteria[0].label, "Annual spend");
+        let err = call(Some(&conn), &snap, &md, "run_decision", &json!({ "scenario_id": id, "criteria": ["Moon"] })).unwrap_err().to_string();
+        assert!(err.contains("no criterion called 'Moon'"), "{err}");
+        assert_eq!(store::runs(&conn, id).unwrap().len(), 1, "the refused run is not stored");
     }
 
     #[test]

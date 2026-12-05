@@ -9,22 +9,26 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/com
 import { ChartContainer, ChartLegend, ChartLegendContent, ChartTooltip, ChartTooltipContent, type ChartConfig } from '@/components/ui/chart'
 import { Input } from '@/components/ui/input'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
-import { dss, type Run } from '@/lib/dss'
+import { descendantIds, dss, isGroup, leaves, treeOrder, type Criterion, type Run } from '@/lib/dss'
 import { Num } from './ui'
 import { Working } from './Working'
 
-export function ResultsStep({ scenarioId, aiEnabled, beforeRun, dirty, labels }: { scenarioId: number; aiEnabled: boolean; labels: Record<string, string>; beforeRun: () => Promise<void>; dirty: boolean }) {
+export function ResultsStep({ scenarioId, aiEnabled, beforeRun, dirty, labels, criteria }: { scenarioId: number; aiEnabled: boolean; labels: Record<string, string>; criteria: Criterion[]; beforeRun: () => Promise<void>; dirty: boolean }) {
   const qc = useQueryClient()
   const runs = useQuery({ queryKey: ['dss', 'runs', scenarioId], queryFn: () => dss.runs(scenarioId) })
   const [selected, setSelected] = useState<number | null>(null)
   const [label, setLabel] = useState('')
+  // leaf ids the user unticked; criteria added later start ticked
+  const leafIds = leaves(criteria).map((c) => c.id)
+  const [off, setOff] = useState<string[]>([])
+  const chosen = leafIds.filter((id) => !off.includes(id))
   const current = selected ?? runs.data?.[0]?.id ?? null
   const run = useQuery({ queryKey: ['dss', 'run', current], queryFn: () => dss.getRun(current!), enabled: current !== null })
 
   const start = useMutation({
     mutationFn: async () => {
       await beforeRun()
-      return dss.run(scenarioId, label.trim())
+      return dss.run(scenarioId, label.trim(), chosen.length === leafIds.length ? undefined : chosen)
     },
     onSuccess: (r) => {
       setLabel('')
@@ -53,11 +57,12 @@ export function ResultsStep({ scenarioId, aiEnabled, beforeRun, dirty, labels }:
         <CardContent className="space-y-3">
           <div className="flex flex-wrap items-center gap-2">
             <Input className="max-w-xs" placeholder="Label (optional), e.g. after workshop" value={label} onChange={(e) => setLabel(e.target.value)} />
-            <Button disabled={start.isPending} onClick={() => start.mutate()}>
+            <Button disabled={start.isPending || chosen.length === 0} onClick={() => start.mutate()}>
               <IconPlayerPlay /> {start.isPending ? 'Running…' : 'Run'}
             </Button>
             {dirty && <span className="text-muted-foreground text-xs">Saving your last edit first…</span>}
           </div>
+          <CriteriaPicker criteria={criteria} off={off} setOff={setOff} />
           {start.error && <p className="text-destructive text-sm">{start.error.message}</p>}
           {runs.data && runs.data.length > 0 && (
             <div className="overflow-x-auto">
@@ -197,5 +202,48 @@ function RankChart({ run }: { run: Run }) {
         ))}
       </BarChart>
     </ChartContainer>
+  )
+}
+
+/** Checkboxes for the criteria a run calculates on. A group is ticked when every leaf below it is. */
+function CriteriaPicker({ criteria, off, setOff }: { criteria: Criterion[]; off: string[]; setOff: (v: string[]) => void }) {
+  if (criteria.length < 2) return null
+  const below = (c: Criterion) => (isGroup(criteria, c.id) ? descendantIds(criteria, c.id).filter((id) => !isGroup(criteria, id)) : [c.id])
+  const toggle = (c: Criterion, on: boolean) => {
+    const ids = below(c)
+    setOff(on ? off.filter((id) => !ids.includes(id)) : [...new Set([...off, ...ids])])
+  }
+  const total = leaves(criteria).length
+  const left = leaves(criteria).filter((c) => !off.includes(c.id)).length
+  return (
+    <fieldset className="space-y-1">
+      <legend className="text-sm font-medium">
+        Criteria to calculate <span className="text-muted-foreground font-normal">({left} of {total})</span>
+      </legend>
+      <div className="flex flex-wrap gap-x-4 text-xs">
+        <button type="button" className="text-primary hover:underline" onClick={() => setOff([])}>Select all</button>
+        <button type="button" className="text-primary hover:underline" onClick={() => setOff(leaves(criteria).map((c) => c.id))}>Clear</button>
+      </div>
+      <div className="space-y-1">
+        {treeOrder(criteria).map(({ c, depth }) => {
+          const ids = below(c)
+          const on = ids.filter((id) => !off.includes(id))
+          return (
+            <label key={c.id} className="flex items-center gap-2 text-sm" style={{ paddingLeft: depth * 20 }}>
+              <input
+                type="checkbox"
+                checked={on.length === ids.length}
+                ref={(el) => {
+                  if (el) el.indeterminate = on.length > 0 && on.length < ids.length
+                }}
+                onChange={(e) => toggle(c, e.target.checked)}
+              />
+              {c.label}
+            </label>
+          )
+        })}
+      </div>
+      {left === 0 && <p className="text-destructive text-xs">Select at least one criterion.</p>}
+    </fieldset>
   )
 }

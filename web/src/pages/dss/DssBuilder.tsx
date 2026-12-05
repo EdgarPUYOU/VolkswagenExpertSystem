@@ -306,7 +306,7 @@ function Builder({ initial, pane }: { initial: Scenario; pane?: BuilderPane }) {
       {step === 'Criteria' && <CriteriaStep spec={spec} update={update} cat={cat.data} judgments={live.judgments} />}
       {step === 'Judgments' && <JudgmentsStep scenario={{ ...live, spec }} preview={preview.data} error={preview.error?.message} aiEnabled={aiEnabled} pane={pane} />}
       {step === 'Method' && <MethodStep spec={spec} onChange={(s) => update(() => s)} />}
-      {step === 'Results' && <ResultsStep labels={Object.fromEntries(spec.alternatives.map((a) => [a.id, a.label]))} scenarioId={id} aiEnabled={aiEnabled} beforeRun={flush} dirty={dirty} />}
+      {step === 'Results' && <ResultsStep criteria={spec.criteria} labels={Object.fromEntries(spec.alternatives.map((a) => [a.id, a.label]))} scenarioId={id} aiEnabled={aiEnabled} beforeRun={flush} dirty={dirty} />}
 
       <div className="flex justify-between">
         <Button variant="outline" disabled={idx === 0} onClick={() => setStep(STEPS[idx - 1])}>
